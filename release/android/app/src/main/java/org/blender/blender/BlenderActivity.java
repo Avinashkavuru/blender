@@ -14,6 +14,9 @@ import android.system.Os;
 import android.util.Log;
 import android.view.View;
 import android.view.WindowManager;
+import android.os.Build;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 
 import java.io.File;
 import java.io.IOException;
@@ -270,16 +273,37 @@ public class BlenderActivity extends SDLActivity {
     }
 
     private void hideNavigationBar() {
-        /* Use the same system UI flags as SDL, but keep the status bar visible. */
+        /* [BF_SDL3_FULLSCREEN_V5] True edge-to-edge fullscreen (status + nav + cutout always) */
+        if (getWindow() == null) {
+            return;
+        }
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
         View decorView = getWindow().getDecorView();
-        int flags = decorView.getSystemUiVisibility();
-        flags &= ~(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
-        flags |= View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
-                 View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
-                 View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
-                 View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
-        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-        decorView.setSystemUiVisibility(flags);
+        if (decorView != null) {
+            decorView.setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            getWindow().setDecorFitsSystemWindows(false);
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            if (lp != null) {
+                lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                getWindow().setAttributes(lp);
+            }
+            WindowInsetsController ctrl = getWindow().getInsetsController();
+            if (ctrl != null) {
+                ctrl.hide(WindowInsets.Type.systemBars());
+                ctrl.setSystemBarsBehavior(
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        }
     }
 
     @Override
@@ -318,6 +342,11 @@ public class BlenderActivity extends SDLActivity {
             Os.setenv("HOME", homeDir.getAbsolutePath(), true);
             Os.setenv("TMPDIR", getCacheDir().getAbsolutePath(), true);
 
+            File certs = new File(extractDir, "5.3/python/lib/python3.13/site-packages/certifi/cacert.pem");
+            if (certs.isFile()) {
+                Os.setenv("SSL_CERT_FILE", certs.getAbsolutePath(), true);
+            }
+
             /* GHOST scales its DPI hint by this so the UI keeps its physical size. */
             renderScaleDivisor = computeRenderScaleDivisor();
             Os.setenv("BLENDER_ANDROID_RENDER_DIVISOR", Integer.toString(renderScaleDivisor), true);
@@ -334,6 +363,7 @@ public class BlenderActivity extends SDLActivity {
         }
 
         super.onCreate(savedInstanceState);
+        hideNavigationBar();
         requestAllFilesAccessIfNeeded();
     }
 
