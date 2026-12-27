@@ -65,9 +65,10 @@ jobs:
             build-essential gcc-14 g++-14 cmake ninja-build patchelf \
             zip unzip git-lfs openjdk-17-jdk python3 python3-pip zstd curl
 
-      - name: Install Android SDK 35 + Build-Tools 35.0.1 (+ NDK r30 via beta channel / direct fallback)
+      - name: Install Android SDK 35 + Build-Tools 35.0.1 (+ NDK r30 & override stale runner env)
         run: |
           export ANDROID_HOME="$HOME/android-sdk"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
           export JAVA_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
           mkdir -p "$ANDROID_HOME/cmdline-tools"
           curl -fLsS "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdline.zip
@@ -100,18 +101,24 @@ jobs:
                 rm -rf /tmp/ndk.zip /tmp/ndk_extract
               fi
             fi
-            echo "=== Installed NDK path: $ANDROID_HOME/ndk/${NDK_VER} ==="
-            ls -la "$ANDROID_HOME/ndk/${NDK_VER}/build/cmake/android.toolchain.cmake"
+            NDK_ROOT="$ANDROID_HOME/ndk/${NDK_VER}"
+            echo "=== Installed NDK path: ${NDK_ROOT} ==="
+            ls -la "${NDK_ROOT}/build/cmake/android.toolchain.cmake"
+            # CRITICAL: Override GitHub runner's stale /usr/local/lib/android NDK env vars!
             echo "ANDROID_NDK_VERSION=${NDK_VER}" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_ROOT=${NDK_ROOT}" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_HOME=${NDK_ROOT}" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK=${NDK_ROOT}" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_LATEST_HOME=${NDK_ROOT}" >> "$GITHUB_ENV"
           fi
 
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
 
       - name: Fetch Blender LFS + prebuilt submodules & Vulkan headers (full_native)
         if: inputs.build_mode == 'full_native'
         run: |
-          # Scoped ONLY to projects.blender.org (globally so submodules inherit it too)
           git config --global credential.https://projects.blender.org.helper \
             '!f() { echo username=; echo password=; }; f'
           git config lfs.url https://projects.blender.org/blender/blender.git/info/lfs
@@ -156,13 +163,14 @@ jobs:
         run: |
           CFG="${{ inputs.config }}"
           source build_files/android/env.sh
+          echo "=== Verified Toolchain: $ANDROID_TOOLCHAIN_FILE ==="
+          test -f "$ANDROID_TOOLCHAIN_FILE"
           cmake -S . -B "../blender_build_android/build_android_${CFG}" -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_TOOLCHAIN_FILE" \
             -DANDROID_ABI="$ANDROID_ABI" -DANDROID_PLATFORM="android-$ANDROID_API" \
             -DHOST_C_COMPILER="$ANDROID_HOST_CC" -DHOST_CXX_COMPILER="$ANDROID_HOST_CXX" \
             -DBLENDER_ANDROID_CONFIG="$CFG"
           ninja -C "../blender_build_android/build_android_${CFG}" blender
-          # Bridge targets are optional in lite config (e.g. Draco is full-only)
           ninja -C "../blender_build_android/build_android_${CFG}" bf_intern_meshopt_bridge || true
           ninja -C "../blender_build_android/build_android_${CFG}" bf_intern_draco_bridge || true
           df -h /
@@ -279,3 +287,28 @@ jobs:
           fi
           gh release upload "$APK_TAG" "$OUT_APK" --clobber
           rm -f /tmp/bf_mykey.keystore
+
+      - name: Send instant push notification via ntfy (if BF_NTFY_TOPIC secret is set)
+        if: always()
+        env:
+          NTFY_TOPIC: ${{ secrets.BF_NTFY_TOPIC }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          if [ -z "$NTFY_TOPIC" ]; then
+            echo "[INFO] BF_NTFY_TOPIC secret not set; skipping push alert."
+            exit 0
+          fi
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if [ "$JOB_STATUS" = "success" ]; then
+            TITLE="Blender APK Ready!"
+            MSG="Cloud build (${{ inputs.config }} / ${{ inputs.build_mode }}) SUCCEEDED! Run bfdl to download."
+            PRIO="high"
+            TAGS="white_check_mark"
+          else
+            TITLE="Blender Cloud Build Failed"
+            MSG="Build (${{ inputs.config }}) ended with status: ${JOB_STATUS}. Check logs: ${RUN_URL}"
+            PRIO="urgent"
+            TAGS="x"
+          fi
+          curl -fsS -H "Title: ${TITLE}" -H "Priority: ${PRIO}" -H "Tags: ${TAGS}" \
+            -H "Click: ${RUN_URL}" -d "${MSG}" "https://ntfy.sh/${NTFY_TOPIC}" || true
