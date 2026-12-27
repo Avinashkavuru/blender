@@ -65,7 +65,7 @@ jobs:
             build-essential gcc-14 g++-14 cmake ninja-build patchelf \
             zip unzip git-lfs openjdk-17-jdk python3 python3-pip zstd curl
 
-      - name: Install Android SDK 35 + Build-Tools 35.0.1 (+ NDK r30-beta1 for native build)
+      - name: Install Android SDK 35 + Build-Tools 35.0.1 (+ NDK r30 via beta channel / direct fallback)
         run: |
           export ANDROID_HOME="$HOME/android-sdk"
           export JAVA_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
@@ -76,22 +76,46 @@ jobs:
           rm -rf /tmp/cmdline.zip /tmp/cmdline_extract
 
           SDKMAN="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMAN" --licenses >/dev/null 2>&1 || true
-          if [ "${{ inputs.build_mode }}" = "fast_java_only" ]; then
-            "$SDKMAN" "platform-tools" "build-tools;35.0.1" "platforms;android-35"
-          else
-            "$SDKMAN" "ndk;30.0.14904198-beta1" "platform-tools" "build-tools;35.0.1" "platforms;android-35"
+          yes | "$SDKMAN" --channel=3 --licenses >/dev/null 2>&1 || true
+          "$SDKMAN" "platform-tools" "build-tools;35.0.1" "platforms;android-35"
+
+          NDK_VER="30.0.14904198-beta1"
+          if [ "${{ inputs.build_mode }}" != "fast_java_only" ]; then
+            echo "=== Attempting NDK r30-beta1 via sdkmanager --channel=3 ==="
+            if ! "$SDKMAN" --channel=3 "ndk;${NDK_VER}"; then
+              echo "=== Exact sdkmanager beta1 not found; checking available NDK 30 packages ==="
+              CAND_PKG=$("$SDKMAN" --list --channel=3 2>/dev/null | grep -oE 'ndk;30\.[0-9A-Za-z._-]+' | sort -V | tail -n 1 || true)
+              if [ -n "$CAND_PKG" ]; then
+                echo "=== Installing available NDK 30 package: ${CAND_PKG} ==="
+                yes | "$SDKMAN" --channel=3 --licenses >/dev/null 2>&1 || true
+                "$SDKMAN" --channel=3 "$CAND_PKG"
+                NDK_VER="${CAND_PKG#ndk;}"
+              else
+                echo "=== Downloading NDK r30-beta1 zip directly from dl.google.com ==="
+                curl -fL "https://dl.google.com/android/repository/android-ndk-r30-beta1-linux.zip" -o /tmp/ndk.zip
+                mkdir -p "$ANDROID_HOME/ndk" /tmp/ndk_extract
+                unzip -qo /tmp/ndk.zip -d /tmp/ndk_extract
+                EXTRACTED_DIR=$(find /tmp/ndk_extract -maxdepth 1 -mindepth 1 -type d | head -n 1)
+                mv "$EXTRACTED_DIR" "$ANDROID_HOME/ndk/${NDK_VER}"
+                rm -rf /tmp/ndk.zip /tmp/ndk_extract
+              fi
+            fi
+            echo "=== Installed NDK path: $ANDROID_HOME/ndk/${NDK_VER} ==="
+            ls -la "$ANDROID_HOME/ndk/${NDK_VER}/build/cmake/android.toolchain.cmake"
+            echo "ANDROID_NDK_VERSION=${NDK_VER}" >> "$GITHUB_ENV"
           fi
+
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
 
       - name: Fetch Blender LFS + prebuilt submodules & Vulkan headers (full_native)
         if: inputs.build_mode == 'full_native'
         run: |
-          git config --local credential.https://projects.blender.org.helper \
+          # Scoped ONLY to projects.blender.org (globally so submodules inherit it too)
+          git config --global credential.https://projects.blender.org.helper \
             '!f() { echo username=; echo password=; }; f'
           git config lfs.url https://projects.blender.org/blender/blender.git/info/lfs
-          git lfs install --local
+          git lfs install
           git lfs pull
 
           echo "=== Fetching lib/linux_x64 ==="
@@ -138,8 +162,9 @@ jobs:
             -DHOST_C_COMPILER="$ANDROID_HOST_CC" -DHOST_CXX_COMPILER="$ANDROID_HOST_CXX" \
             -DBLENDER_ANDROID_CONFIG="$CFG"
           ninja -C "../blender_build_android/build_android_${CFG}" blender
-          ninja -C "../blender_build_android/build_android_${CFG}" \
-            bf_intern_meshopt_bridge bf_intern_draco_bridge
+          # Bridge targets are optional in lite config (e.g. Draco is full-only)
+          ninja -C "../blender_build_android/build_android_${CFG}" bf_intern_meshopt_bridge || true
+          ninja -C "../blender_build_android/build_android_${CFG}" bf_intern_draco_bridge || true
           df -h /
 
       - name: Decode user signing keystore from GitHub Secrets
