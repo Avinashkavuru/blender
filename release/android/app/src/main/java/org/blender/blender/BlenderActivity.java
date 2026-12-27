@@ -14,6 +14,8 @@ import android.system.Os;
 import android.util.Log;
 import android.view.View;
 import android.view.WindowManager;
+import android.content.pm.ActivityInfo;
+import android.view.ViewGroup;
 import android.os.Build;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -273,12 +275,24 @@ public class BlenderActivity extends SDLActivity {
     }
 
     private void hideNavigationBar() {
-        /* [BF_SDL3_FULLSCREEN_V5] True edge-to-edge fullscreen (status + nav + cutout always) */
+        /* [BF_SDL3_LANDSCAPE_FULLSCREEN_V7] True edge-to-edge fullscreen + cutout always + zero insets padding */
         if (getWindow() == null) {
             return;
         }
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        getWindow().addFlags(
+            WindowManager.LayoutParams.FLAG_FULLSCREEN
+            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            if (lp != null) {
+                lp.layoutInDisplayCutoutMode =
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                        ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                        : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                getWindow().setAttributes(lp);
+            }
+        }
         View decorView = getWindow().getDecorView();
         if (decorView != null) {
             decorView.setSystemUiVisibility(
@@ -291,12 +305,6 @@ public class BlenderActivity extends SDLActivity {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             getWindow().setDecorFitsSystemWindows(false);
-            WindowManager.LayoutParams lp = getWindow().getAttributes();
-            if (lp != null) {
-                lp.layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-                getWindow().setAttributes(lp);
-            }
             WindowInsetsController ctrl = getWindow().getInsetsController();
             if (ctrl != null) {
                 ctrl.hide(WindowInsets.Type.systemBars());
@@ -304,6 +312,32 @@ public class BlenderActivity extends SDLActivity {
                     WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             }
         }
+        View content = findViewById(android.R.id.content);
+        if (content != null) {
+            content.setFitsSystemWindows(false);
+            content.setPadding(0, 0, 0, 0);
+            if (content instanceof ViewGroup) {
+                ViewGroup vg = (ViewGroup) content;
+                for (int i = 0; i < vg.getChildCount(); i++) {
+                    View child = vg.getChildAt(i);
+                    child.setFitsSystemWindows(false);
+                    child.setPadding(0, 0, 0, 0);
+                }
+            }
+        }
+    }
+
+    @Override
+    public void setRequestedOrientation(int requestedOrientation) {
+        /* Lock Blender permanently to sensorLandscape so SDL3 never flips to portrait */
+        super.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        super.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        hideNavigationBar();
     }
 
     @Override
@@ -362,7 +396,18 @@ public class BlenderActivity extends SDLActivity {
             setIntent(new Intent(getIntent()).setData(null));
         }
 
+        /* [BF_SDL3_LANDSCAPE_FULLSCREEN_V7_PRE] Force landscape + cutout before SDL creates SurfaceView */
+        try {
+            Os.setenv("SDL_HINT_ORIENTATIONS", "LandscapeLeft LandscapeRight", true);
+        } catch (Exception ignored) {}
+        super.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        hideNavigationBar();
         super.onCreate(savedInstanceState);
+        View bfDecor = getWindow() != null ? getWindow().getDecorView() : null;
+        if (bfDecor != null) {
+            bfDecor.postDelayed(this::hideNavigationBar, 400);
+            bfDecor.postDelayed(this::hideNavigationBar, 1500);
+        }
         hideNavigationBar();
         requestAllFilesAccessIfNeeded();
     }
