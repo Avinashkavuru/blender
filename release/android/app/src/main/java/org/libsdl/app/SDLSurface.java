@@ -200,17 +200,13 @@ public class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
     // Window inset
     @Override
     public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-        if (Build.VERSION.SDK_INT >= 30 /* Android 11 (R) */) {
-            Insets combined = insets.getInsets(WindowInsets.Type.systemBars() |
-                                               WindowInsets.Type.systemGestures() |
-                                               WindowInsets.Type.mandatorySystemGestures() |
-                                               WindowInsets.Type.tappableElement() |
-                                               WindowInsets.Type.displayCutout());
-
-            SDLActivity.onNativeInsetsChanged(combined.left, combined.right, combined.top, combined.bottom);
+        /* [BF_ZERO_INSETS_V8] Permanently zero native safe-area insets so Blender fills top edge */
+        if (!SDLActivity.mBrokenLibraries) {
+            SDLActivity.onNativeInsetsChanged(0, 0, 0, 0);
         }
-
-        // Pass these to any child views in case they need them
+        if (Build.VERSION.SDK_INT >= 30) {
+            return WindowInsets.CONSUMED;
+        }
         return insets;
     }
 
