@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       config:
-        description: 'Build config (lite = fast ~35m, full = Cycles/USD ~60m)'
+        description: 'Build config (lite = fast, full = Cycles/USD)'
         required: true
         default: 'lite'
         type: choice
@@ -12,17 +12,17 @@ on:
           - lite
           - full
       build_mode:
-        description: 'full_native (compile C++ + cache stage) or fast_java_only (~3m using cached stage)'
+        description: 'fast_sdl_gradle (~4m using cached stage) or full_native (compile C++ + cache stage)'
         required: true
-        default: 'full_native'
+        default: 'fast_sdl_gradle'
         type: choice
         options:
+          - fast_sdl_gradle
           - full_native
-          - fast_java_only
       version_code:
-        description: 'APK versionCode (must be > 105030000 to update over existing Blender)'
+        description: 'APK versionCode (must be > 105030002 to update over previous build)'
         required: true
-        default: '105030002'
+        default: '105030003'
         type: string
 
 permissions:
@@ -35,6 +35,7 @@ jobs:
 
     steps:
       - name: Free runner disk space (~30+ GB)
+        if: inputs.build_mode == 'full_native'
         run: |
           echo "=== Disk before cleanup ==="
           df -h /
@@ -58,18 +59,26 @@ jobs:
           fetch-depth: 1
           lfs: false
 
-      - name: Install build dependencies (GCC 14, CMake, Ninja, JDK 17, patchelf)
+      - name: Install build dependencies (JDK 21 for Gradle 9.4.1 / AGP 9.2.0)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq \
-            build-essential gcc-14 g++-14 cmake ninja-build patchelf \
-            zip unzip git-lfs openjdk-17-jdk python3 python3-pip zstd curl
+          if [ "${{ inputs.build_mode }}" = "fast_sdl_gradle" ]; then
+            sudo apt-get install -y -qq openjdk-21-jdk zip unzip zstd curl
+          else
+            sudo apt-get install -y -qq \
+              build-essential gcc-14 g++-14 cmake ninja-build patchelf \
+              zip unzip git-lfs openjdk-21-jdk python3 python3-pip zstd curl
+          fi
 
-      - name: Install Android SDK 35 + Build-Tools 35.0.1 (+ NDK r30 & override stale runner env)
+      - name: Setup Android SDK 36 + Build-Tools (+ NDK r30 for full_native)
         run: |
+          set -euo pipefail
           export ANDROID_HOME="$HOME/android-sdk"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
-          export JAVA_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
+          export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64"
+          echo "=== Using JAVA_HOME: $JAVA_HOME ==="
+          "$JAVA_HOME/bin/java" -version
+
           mkdir -p "$ANDROID_HOME/cmdline-tools"
           curl -fLsS "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdline.zip
           unzip -qo /tmp/cmdline.zip -d /tmp/cmdline_extract
@@ -78,21 +87,40 @@ jobs:
 
           SDKMAN="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMAN" --channel=3 --licenses >/dev/null 2>&1 || true
-          "$SDKMAN" "platform-tools" "build-tools;35.0.1" "platforms;android-35"
+
+          # Detect compileSdkVersion (36) from release/android/app/build.gradle
+          CSDK=$(grep -hE 'compileSdk(Version)?[[:space:]=]+[0-9]+' release/android/app/build.gradle* 2>/dev/null | grep -oE '[0-9]+' | head -n 1 || true)
+          CSDK="${CSDK:-36}"
+          echo "=== Detected compileSdkVersion: ${CSDK} ==="
+
+          # Pick latest matching build-tools for CSDK (e.g. 36.0.0), plus 35.0.1 fallback
+          BT_PKG=$("$SDKMAN" --list 2>/dev/null | grep -oE "build-tools;${CSDK}\.[0-9.]+" | sort -V | tail -n 1 || true)
+          BT_PKG="${BT_PKG:-build-tools;35.0.1}"
+          echo "=== Installing SDK packages: platform-tools, platforms;android-${CSDK}, ${BT_PKG}, build-tools;35.0.1 ==="
+
+          SDK_PKGS=("platform-tools" "platforms;android-${CSDK}" "$BT_PKG")
+          if [ "$BT_PKG" != "build-tools;35.0.1" ]; then
+            SDK_PKGS+=("build-tools;35.0.1")
+          fi
+          if [ "$CSDK" != "35" ]; then
+            SDK_PKGS+=("platforms;android-35")
+          fi
+          "$SDKMAN" "${SDK_PKGS[@]}"
+          yes | "$SDKMAN" --licenses >/dev/null 2>&1 || true
+
+          BT_VER="${BT_PKG#build-tools;}"
+          echo "BF_BUILD_TOOLS_DIR=$ANDROID_HOME/build-tools/${BT_VER}" >> "$GITHUB_ENV"
 
           NDK_VER="30.0.14904198-beta1"
-          if [ "${{ inputs.build_mode }}" != "fast_java_only" ]; then
-            echo "=== Attempting NDK r30-beta1 via sdkmanager --channel=3 ==="
+          if [ "${{ inputs.build_mode }}" = "full_native" ]; then
+            echo "=== Attempting NDK r30 via sdkmanager --channel=3 ==="
             if ! "$SDKMAN" --channel=3 "ndk;${NDK_VER}"; then
-              echo "=== Exact sdkmanager beta1 not found; checking available NDK 30 packages ==="
               CAND_PKG=$("$SDKMAN" --list --channel=3 2>/dev/null | grep -oE 'ndk;30\.[0-9A-Za-z._-]+' | sort -V | tail -n 1 || true)
               if [ -n "$CAND_PKG" ]; then
-                echo "=== Installing available NDK 30 package: ${CAND_PKG} ==="
                 yes | "$SDKMAN" --channel=3 --licenses >/dev/null 2>&1 || true
                 "$SDKMAN" --channel=3 "$CAND_PKG"
                 NDK_VER="${CAND_PKG#ndk;}"
               else
-                echo "=== Downloading NDK r30-beta1 zip directly from dl.google.com ==="
                 curl -fL "https://dl.google.com/android/repository/android-ndk-r30-beta1-linux.zip" -o /tmp/ndk.zip
                 mkdir -p "$ANDROID_HOME/ndk" /tmp/ndk_extract
                 unzip -qo /tmp/ndk.zip -d /tmp/ndk_extract
@@ -102,9 +130,7 @@ jobs:
               fi
             fi
             NDK_ROOT="$ANDROID_HOME/ndk/${NDK_VER}"
-            echo "=== Installed NDK path: ${NDK_ROOT} ==="
             ls -la "${NDK_ROOT}/build/cmake/android.toolchain.cmake"
-            # CRITICAL: Override GitHub runner's stale /usr/local/lib/android NDK env vars!
             echo "ANDROID_NDK_VERSION=${NDK_VER}" >> "$GITHUB_ENV"
             echo "ANDROID_NDK_ROOT=${NDK_ROOT}" >> "$GITHUB_ENV"
             echo "ANDROID_NDK_HOME=${NDK_ROOT}" >> "$GITHUB_ENV"
@@ -125,23 +151,18 @@ jobs:
           git lfs install
           git lfs pull
 
-          echo "=== Fetching lib/linux_x64 ==="
           git -c submodule.lib/linux_x64.update=checkout submodule update --init --depth 1 lib/linux_x64 || \
             git -c submodule.lib/linux_x64.update=checkout submodule update --init lib/linux_x64
-
-          echo "=== Fetching lib/android_arm64 ==="
           git submodule update --init --depth 1 lib/android_arm64 || \
             git submodule update --init lib/android_arm64
 
           VULKAN_VER="$(sed -nE 's/^set\(VULKAN_VERSION ([0-9.]+)\).*/\1/p' build_files/build_environment/cmake/versions.cmake)"
           VULKAN_VER="${VULKAN_VER:-1.4.341}"
-          echo "=== Fetching Khronos Vulkan-Headers v${VULKAN_VER} ==="
           curl -fLsS "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v${VULKAN_VER}.tar.gz" -o /tmp/vh.tar.gz
           tar -xzf /tmp/vh.tar.gz -C /tmp
           mkdir -p ../blender_build_android/lib/vulkan_headers
           cp -R "/tmp/Vulkan-Headers-${VULKAN_VER}/include" ../blender_build_android/lib/vulkan_headers/include
           rm -rf /tmp/vh.tar.gz "/tmp/Vulkan-Headers-${VULKAN_VER}"
-          df -h /
 
       - name: Build host codegen tools (full_native)
         if: inputs.build_mode == 'full_native'
@@ -156,14 +177,12 @@ jobs:
             -DCMAKE_BUILD_RPATH="$PWD/lib/linux_x64/tbb/lib"
           ninja -C "../blender_build_android/build_host_tools_${CFG}" \
             makesdna makesrna datatoc msgfmt shader_tool
-          df -h /
 
       - name: Cross-compile Blender arm64 libblender.so (full_native)
         if: inputs.build_mode == 'full_native'
         run: |
           CFG="${{ inputs.config }}"
           source build_files/android/env.sh
-          echo "=== Verified Toolchain: $ANDROID_TOOLCHAIN_FILE ==="
           test -f "$ANDROID_TOOLCHAIN_FILE"
           cmake -S . -B "../blender_build_android/build_android_${CFG}" -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_TOOLCHAIN_FILE" \
@@ -173,7 +192,6 @@ jobs:
           ninja -C "../blender_build_android/build_android_${CFG}" blender
           ninja -C "../blender_build_android/build_android_${CFG}" bf_intern_meshopt_bridge || true
           ninja -C "../blender_build_android/build_android_${CFG}" bf_intern_draco_bridge || true
-          df -h /
 
       - name: Decode user signing keystore from GitHub Secrets
         env:
@@ -188,102 +206,130 @@ jobs:
             echo "[WARN] BF_KEYSTORE_B64 not set; falling back to debug key."
           fi
 
-      - name: Package & sign APK (full_native) and cache native stage for 3-minute Java rebuilds
+      - name: Stage native libs & cache (full_native)
         if: inputs.build_mode == 'full_native'
         env:
           GH_TOKEN: ${{ github.token }}
-          BF_KS_PASS_VALUE: ${{ secrets.BF_KEYSTORE_PASS }}
-          BF_KS_ALIAS_VALUE: ${{ secrets.BF_KEY_ALIAS }}
         run: |
           CFG="${{ inputs.config }}"
           export BLENDER_ANDROID_CONFIG="$CFG"
-          export BLENDER_ANDROID_VERSION_CODE="${{ inputs.version_code }}"
-          export BLENDER_ANDROID_VERSION_NAME="5.3.0-bf-${CFG}"
-          if [ "${HAS_USER_KEYSTORE:-0}" = "1" ]; then
-            export BLENDER_ANDROID_KEYSTORE="/tmp/bf_mykey.keystore"
-            export BLENDER_ANDROID_KEY_ALIAS="${BF_KS_ALIAS_VALUE:-blenderkey}"
-            export BLENDER_ANDROID_KEYSTORE_PASS="BF_KS_PASS_VALUE"
-          fi
           bash build_files/android/apk/package.sh
-
           STAGE="../blender_build_android/android_apk_stage_${CFG}"
-          OUT_APK="/tmp/00_Blender_Cloud_${CFG}.apk"
-          cp "${STAGE}/blender-${CFG}.apk" "$OUT_APK"
-          ls -lh "$OUT_APK"
-
-          echo "=== Caching native stage (lib + assets) for future 3-minute Java/ML-Kit builds ==="
           STAGE_ARCHIVE="/tmp/native-stage-${CFG}.tar.zst"
           tar --zstd -cf "$STAGE_ARCHIVE" -C "$STAGE" lib assets
-          ls -lh "$STAGE_ARCHIVE"
-
           STAGE_TAG="native-stage-${CFG}"
           if ! gh release view "$STAGE_TAG" >/dev/null 2>&1; then
             gh release create "$STAGE_TAG" --title "Cached Native Stage (${CFG})" \
-              --notes "Prebuilt libblender.so + runtime assets for fast 3-minute Java/ML Kit APK rebuilds." --prerelease
+              --notes "Prebuilt libblender.so + libSDL3.so + runtime assets for fast SDL3 Gradle APK rebuilds." --prerelease
           fi
           gh release upload "$STAGE_TAG" "$STAGE_ARCHIVE" --clobber
 
-          APK_TAG="bf-cloud-latest"
-          if ! gh release view "$APK_TAG" >/dev/null 2>&1; then
-            gh release create "$APK_TAG" --title "BF Blender Android Cloud Builds" \
-              --notes "Latest signed Blender Android APK built via GitHub Actions."
-          fi
-          gh release upload "$APK_TAG" "$OUT_APK" --clobber
-          rm -f /tmp/bf_mykey.keystore
-
-      - name: Fast Java-only rebuild using cached native stage (~3 minutes)
-        if: inputs.build_mode == 'fast_java_only'
+      - name: Assemble & sign SDL3 APK via release/android Gradle (~4 minutes)
         env:
           GH_TOKEN: ${{ github.token }}
           BF_KS_PASS_VALUE: ${{ secrets.BF_KEYSTORE_PASS }}
           BF_KS_ALIAS_VALUE: ${{ secrets.BF_KEY_ALIAS }}
         run: |
+          set -euo pipefail
           CFG="${{ inputs.config }}"
-          STAGE_TAG="native-stage-${CFG}"
-          STAGE_ARCHIVE="/tmp/native-stage-${CFG}.tar.zst"
           STAGE="../blender_build_android/android_apk_stage_${CFG}"
-          mkdir -p "$STAGE"
 
-          echo "=== Downloading cached native stage from release ${STAGE_TAG} ==="
-          gh release download "$STAGE_TAG" -p "native-stage-${CFG}.tar.zst" -D /tmp
-          tar --zstd -xf "$STAGE_ARCHIVE" -C "$STAGE"
+          if [ "${{ inputs.build_mode }}" = "fast_sdl_gradle" ]; then
+            STAGE_TAG="native-stage-${CFG}"
+            STAGE_ARCHIVE="/tmp/native-stage-${CFG}.tar.zst"
+            mkdir -p "$STAGE"
+            echo "=== Downloading cached 286MB native stage from release ${STAGE_TAG} ==="
+            gh release download "$STAGE_TAG" -p "native-stage-${CFG}.tar.zst" -D /tmp
+            tar --zstd -xf "$STAGE_ARCHIVE" -C "$STAGE"
+            rm -f "$STAGE_ARCHIVE"
+          fi
 
-          BT="$ANDROID_HOME/build-tools/35.0.1"
-          ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
-          APP_DIR="build_files/android/apk/app"
+          # Verify SDL3 native engine before packaging
+          echo "=== Verifying cached native libs ==="
+          ls -lh "$STAGE/lib/arm64-v8a/libblender.so" "$STAGE/lib/arm64-v8a/libSDL3.so" "$STAGE/lib/arm64-v8a/libc++_shared.so"
+
+          GRADLE_STAGE="/tmp/bf_gradle_sdl_${CFG}"
+          rm -rf "$GRADLE_STAGE"
+          cp -R release/android "$GRADLE_STAGE"
+          chmod +x "$GRADLE_STAGE/gradlew"
+
+          # Bump Gradle heap to 4GB so packing ~300MB assets + 150 .so libs never hits OOM
+          sed -i 's/-Xmx2048m/-Xmx4096m/g' "$GRADLE_STAGE/gradle.properties" || true
+
+          # Stage JNI native libraries into Gradle app module
+          JNI_DST="$GRADLE_STAGE/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JNI_DST"
+          cp -a "$STAGE/lib/arm64-v8a/." "$JNI_DST/"
+          echo "=== Staged $(ls -1 "$JNI_DST" | wc -l) .so libraries into jniLibs/arm64-v8a ==="
+
+          # Stage portable 5.3 runtime tree into assets/extract/5.3/ (matches platform_android_stage.cmake)
+          ASSETS_DST="$GRADLE_STAGE/app/src/main/assets/extract/5.3"
+          mkdir -p "$ASSETS_DST"
+          if [ -f "$STAGE/assets/blender_runtime.zip" ]; then
+            echo "=== Unpacking blender_runtime.zip into assets/extract/5.3/ ==="
+            unzip -qo "$STAGE/assets/blender_runtime.zip" -d "$ASSETS_DST"
+          else
+            echo "[ERROR] Missing $STAGE/assets/blender_runtime.zip!"
+            exit 1
+          fi
+
+          # CRITICAL: Remove broken symlinks & empty directories so BlenderActivity.extractAssetDir
+          # never misinterprets an empty directory as a file (AssetManager.list() returns [] on empty dirs!)
+          find "$ASSETS_DST" -type l ! -exec test -e {} \; -delete 2>/dev/null || true
+          find "$ASSETS_DST" -type d -empty -delete 2>/dev/null || true
+          echo "=== Top-level extracted runtime dirs ==="
+          ls -la "$ASSETS_DST"
+
+          # Write local.properties so Gradle uses our installed SDK 36
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$GRADLE_STAGE/local.properties"
+
+          echo "=== Running official SDL3 Gradle assembleRelease (JDK 21, SDK 36) ==="
+          "$GRADLE_STAGE/gradlew" -p "$GRADLE_STAGE" assembleRelease --no-daemon --no-configuration-cache \
+            -PblenderVersionName="5.3.0-bf-${CFG}" \
+            -PblenderVersionCode="${{ inputs.version_code }}" \
+            -PblenderMinSdk=31 \
+            -PblenderAbi=arm64-v8a
+
+          BUILT_APK=$(find "$GRADLE_STAGE/app/build/outputs/apk/release" -maxdepth 2 -name '*.apk' | head -n 1 || true)
+          if [ -z "$BUILT_APK" ] || [ ! -f "$BUILT_APK" ]; then
+            echo "[ERROR] Gradle did not produce an APK under app/build/outputs/apk/release!"
+            find "$GRADLE_STAGE/app/build/outputs" -maxdepth 4 || true
+            exit 1
+          fi
+          echo "=== Gradle built APK: $BUILT_APK ==="
+          ls -lh "$BUILT_APK"
+
+          BT="${BF_BUILD_TOOLS_DIR:-$ANDROID_HOME/build-tools/35.0.1}"
           OUT_APK="/tmp/00_Blender_Cloud_${CFG}.apk"
+          cp "$BUILT_APK" "$OUT_APK"
 
-          mkdir -p "$STAGE/javac" "$STAGE/dex" "$STAGE/rescompiled"
-          "$JAVA_HOME/bin/javac" -classpath "$ANDROID_JAR" -source 17 -target 17 \
-            -d "$STAGE/javac" $(find "$APP_DIR/src/main/java" -name '*.java')
-          "$BT/d8" --min-api 31 --output "$STAGE/dex" $(find "$STAGE/javac" -name '*.class')
-
-          "$BT/aapt2" compile --dir "$APP_DIR/src/main/res" -o "$STAGE/rescompiled/res.zip"
-          "$BT/aapt2" link -o "$STAGE/base.apk" -I "$ANDROID_JAR" \
-            --manifest "$APP_DIR/src/main/AndroidManifest.xml" \
-            "$STAGE/rescompiled/res.zip" \
-            -A "$STAGE/assets" -0 zip \
-            --min-sdk-version 31 --target-sdk-version 34 \
-            --version-code "${{ inputs.version_code }}" \
-            --version-name "5.3.0-bf-${CFG}"
-
-          cp "$STAGE/base.apk" "$OUT_APK"
-          ( cd "$STAGE/dex" && zip -q "$OUT_APK" classes.dex )
-          ( cd "$STAGE" && zip -qr "$OUT_APK" lib )
+          # Strip Gradle's debug signature entries individually (avoids zip -d aborting on unmatched globs)
+          for sigpat in 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/*.EC' 'META-INF/MANIFEST.MF'; do
+            zip -qd "$OUT_APK" "$sigpat" 2>/dev/null || true
+          done
           "$BT/zipalign" -f -p 4 "$OUT_APK" "${OUT_APK}.aligned"
           mv "${OUT_APK}.aligned" "$OUT_APK"
 
           if [ "${HAS_USER_KEYSTORE:-0}" = "1" ]; then
+            echo "=== Signing APK with user's mykey.keystore ==="
             "$BT/apksigner" sign --ks /tmp/bf_mykey.keystore \
               --ks-key-alias "${BF_KS_ALIAS_VALUE:-blenderkey}" \
               --ks-pass "env:BF_KS_PASS_VALUE" "$OUT_APK"
+          else
+            echo "[ERROR] User keystore missing!"
+            exit 1
           fi
-          "$BT/apksigner" verify --print-certs "$OUT_APK" | head -n 4
+
+          echo "=== Verifying final APK signature, package, versionCode & SDL libs ==="
+          "$BT/apksigner" verify --print-certs "$OUT_APK" | head -n 5
+          "$BT/aapt2" dump badging "$OUT_APK" | head -n 3
+          unzip -l "$OUT_APK" | grep -E 'libSDL3\.so|libblender\.so|classes\.dex' | head -n 10
+          ls -lh "$OUT_APK"
 
           APK_TAG="bf-cloud-latest"
           if ! gh release view "$APK_TAG" >/dev/null 2>&1; then
             gh release create "$APK_TAG" --title "BF Blender Android Cloud Builds" \
-              --notes "Latest signed Blender Android APK built via GitHub Actions."
+              --notes "Latest signed Blender Android SDL3 APK built via GitHub Actions."
           fi
           gh release upload "$APK_TAG" "$OUT_APK" --clobber
           rm -f /tmp/bf_mykey.keystore
@@ -300,13 +346,13 @@ jobs:
           fi
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           if [ "$JOB_STATUS" = "success" ]; then
-            TITLE="Blender APK Ready!"
-            MSG="Cloud build (${{ inputs.config }} / ${{ inputs.build_mode }}) SUCCEEDED! Run bfdl to download."
+            TITLE="Blender SDL3 APK Ready!"
+            MSG="Fast SDL3 Fullscreen build (${{ inputs.config }}) SUCCEEDED! Run bfdl and tap Update."
             PRIO="high"
             TAGS="white_check_mark"
           else
             TITLE="Blender Cloud Build Failed"
-            MSG="Build (${{ inputs.config }}) ended with status: ${JOB_STATUS}. Check logs: ${RUN_URL}"
+            MSG="Build (${{ inputs.config }} / ${{ inputs.build_mode }}) status: ${JOB_STATUS}. Logs: ${RUN_URL}"
             PRIO="urgent"
             TAGS="x"
           fi
