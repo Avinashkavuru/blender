@@ -485,7 +485,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
         setContentView(mLayout);
 
-        setWindowStyle(false);
+        setWindowStyle(true);
 
         getWindow().getDecorView().setOnSystemUiVisibilityChangeListener(this);
 
@@ -933,8 +933,14 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                         if (Build.VERSION.SDK_INT >= 30 /* Android 11 (R) */) {
                             window.getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
                         }
-                        if (Build.VERSION.SDK_INT >= 30 /* Android 11 (R) */ &&
-                            Build.VERSION.SDK_INT < 35 /* Android 15 */) {
+                        if (Build.VERSION.SDK_INT >= 30 /* Android 11 (R) */) {
+                            window.setDecorFitsSystemWindows(false);
+                            android.view.WindowInsetsController ic = window.getInsetsController();
+                            if (ic != null) {
+                                ic.hide(android.view.WindowInsets.Type.systemBars());
+                                ic.setSystemBarsBehavior(
+                                    android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                            }
                             SDLActivity.onNativeInsetsChanged(0, 0, 0, 0);
                         }
                     }
@@ -1103,7 +1109,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
      */
     public static void setWindowStyle(boolean fullscreen) {
         // Called from SDLMain() thread and can't directly affect the view
-        mSingleton.sendCommand(COMMAND_CHANGE_WINDOW_STYLE, fullscreen ? 1 : 0);
+        mSingleton.sendCommand(COMMAND_CHANGE_WINDOW_STYLE, 1); /* [BF_SDL3_V8_BRIDGE] always fullscreen */
     }
 
     /**
@@ -1380,6 +1386,23 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     // This method is called by SDLControllerManager's API 26 Generic Motion Handler.
     public static View getContentView() {
         return mLayout;
+    }
+
+    public static ViewGroup bfGetRootLayout() {
+        return mLayout;
+    }
+
+    public static void bfCommitText(String text) {
+        if (text == null || text.isEmpty() || mBrokenLibraries) {
+            return;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c > 0 && c < 128) {
+                SDLInputConnection.nativeGenerateScancodeForUnichar(c);
+            }
+        }
+        SDLInputConnection.nativeCommitText(text, 1);
     }
 
     static class ShowTextInputTask implements Runnable {
