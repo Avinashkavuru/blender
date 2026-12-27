@@ -42,6 +42,7 @@ import org.libsdl.app.SDLSurface;
  */
 public class BlenderActivity extends SDLActivity {
     private static final String LOG_TAG = "blender";
+    private BFTouchOverlay bfOverlay; /* [BF_TOUCH_OVERLAY_V8] */
 
     @Override
     protected String[] getLibraries() {
@@ -312,6 +313,9 @@ public class BlenderActivity extends SDLActivity {
                     WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             }
         }
+        if (!SDLActivity.mBrokenLibraries) {
+            try { SDLActivity.onNativeInsetsChanged(0, 0, 0, 0); } catch (Throwable ignored) {}
+        }
         View content = findViewById(android.R.id.content);
         if (content != null) {
             content.setFitsSystemWindows(false);
@@ -409,6 +413,9 @@ public class BlenderActivity extends SDLActivity {
             bfDecor.postDelayed(this::hideNavigationBar, 1500);
         }
         hideNavigationBar();
+        if (!SDLActivity.mBrokenLibraries && SDLActivity.bfGetRootLayout() != null) {
+            bfOverlay = new BFTouchOverlay(this, SDLActivity.bfGetRootLayout(), this::hideNavigationBar);
+        }
         requestAllFilesAccessIfNeeded();
     }
 
@@ -423,5 +430,22 @@ public class BlenderActivity extends SDLActivity {
         catch (Exception e) {
             Log.w(LOG_TAG, "Failed to open the all-files access settings", e);
         }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (bfOverlay != null) {
+            bfOverlay.onRequestPermissionsResult(requestCode, grantResults);
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (bfOverlay != null) {
+            bfOverlay.destroy();
+            bfOverlay = null;
+        }
+        super.onDestroy();
     }
 }
