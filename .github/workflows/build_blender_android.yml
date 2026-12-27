@@ -59,11 +59,11 @@ jobs:
           fetch-depth: 1
           lfs: false
 
-      - name: Install build dependencies (JDK 21 for Gradle 9.4.1 / AGP 9.2.0)
+      - name: Install build dependencies (JDK 21 + git-lfs for Gradle 9.4.1 / AGP 9.2.0)
         run: |
           sudo apt-get update -qq
           if [ "${{ inputs.build_mode }}" = "fast_sdl_gradle" ]; then
-            sudo apt-get install -y -qq openjdk-21-jdk zip unzip zstd curl
+            sudo apt-get install -y -qq openjdk-21-jdk git-lfs zip unzip zstd curl
           else
             sudo apt-get install -y -qq \
               build-essential gcc-14 g++-14 cmake ninja-build patchelf \
@@ -88,12 +88,10 @@ jobs:
           SDKMAN="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMAN" --channel=3 --licenses >/dev/null 2>&1 || true
 
-          # Detect compileSdkVersion (36) from release/android/app/build.gradle
           CSDK=$(grep -hE 'compileSdk(Version)?[[:space:]=]+[0-9]+' release/android/app/build.gradle* 2>/dev/null | grep -oE '[0-9]+' | head -n 1 || true)
           CSDK="${CSDK:-36}"
           echo "=== Detected compileSdkVersion: ${CSDK} ==="
 
-          # Pick latest matching build-tools for CSDK (e.g. 36.0.0), plus 35.0.1 fallback
           BT_PKG=$("$SDKMAN" --list 2>/dev/null | grep -oE "build-tools;${CSDK}\.[0-9.]+" | sort -V | tail -n 1 || true)
           BT_PKG="${BT_PKG:-build-tools;35.0.1}"
           echo "=== Installing SDK packages: platform-tools, platforms;android-${CSDK}, ${BT_PKG}, build-tools;35.0.1 ==="
@@ -224,7 +222,7 @@ jobs:
           fi
           gh release upload "$STAGE_TAG" "$STAGE_ARCHIVE" --clobber
 
-      - name: Assemble & sign SDL3 APK via release/android Gradle (~4 minutes)
+      - name: Assemble & sign SDL3 APK via release/android Gradle (~3-4 minutes)
         env:
           GH_TOKEN: ${{ github.token }}
           BF_KS_PASS_VALUE: ${{ secrets.BF_KEYSTORE_PASS }}
@@ -233,6 +231,25 @@ jobs:
           set -euo pipefail
           CFG="${{ inputs.config }}"
           STAGE="../blender_build_android/android_apk_stage_${CFG}"
+
+          # CRITICAL: Pull Git LFS binary assets under release/android/** (gradle-wrapper.jar + .webp icons)
+          echo "=== Fetching Git LFS files for release/android/** ==="
+          git config --global credential.https://projects.blender.org.helper \
+            '!f() { echo username=; echo password=; }; f'
+          git lfs install --local || true
+          git lfs pull --include="release/android/**" || true
+          if grep -rlq "https://git-lfs.github.com/spec/v1" release/android 2>/dev/null; then
+            echo "=== Retrying release/android/** LFS pull from projects.blender.org ==="
+            git config lfs.url https://projects.blender.org/blender/blender.git/info/lfs
+            git lfs pull --include="release/android/**" || true
+          fi
+          LFS_LEFT=$(grep -rl "https://git-lfs.github.com/spec/v1" release/android 2>/dev/null || true)
+          if [ -n "$LFS_LEFT" ]; then
+            echo "=== [WARN] Remaining LFS pointers in release/android ==="
+            echo "$LFS_LEFT"
+          else
+            echo "=== [OK] All release/android binary assets (icons + wrapper) resolved cleanly ==="
+          fi
 
           if [ "${{ inputs.build_mode }}" = "fast_sdl_gradle" ]; then
             STAGE_TAG="native-stage-${CFG}"
@@ -273,8 +290,7 @@ jobs:
             exit 1
           fi
 
-          # CRITICAL: Remove broken symlinks & empty directories so BlenderActivity.extractAssetDir
-          # never misinterprets an empty directory as a file (AssetManager.list() returns [] on empty dirs!)
+          # Remove broken symlinks & empty directories so BlenderActivity.extractAssetDir never fails
           find "$ASSETS_DST" -type l ! -exec test -e {} \; -delete 2>/dev/null || true
           find "$ASSETS_DST" -type d -empty -delete 2>/dev/null || true
           echo "=== Top-level extracted runtime dirs ==="
@@ -283,8 +299,23 @@ jobs:
           # Write local.properties so Gradle uses our installed SDK 36
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$GRADLE_STAGE/local.properties"
 
+          # Choose gradlew if wrapper jar is valid, else download exact Gradle binary directly (bulletproof fallback)
+          if unzip -tq "$GRADLE_STAGE/gradle/wrapper/gradle-wrapper.jar" >/dev/null 2>&1; then
+            GRADLE_BIN="$GRADLE_STAGE/gradlew"
+            echo "=== Using valid gradle-wrapper.jar ==="
+          else
+            GRADLE_VER=$(grep -oE 'gradle-[0-9.]+-bin\.zip' "$GRADLE_STAGE/gradle/wrapper/gradle-wrapper.properties" | head -n 1 | sed -E 's/gradle-([0-9.]+)-bin\.zip/\1/' || true)
+            GRADLE_VER="${GRADLE_VER:-9.4.1}"
+            echo "=== Downloading Gradle ${GRADLE_VER} directly (bypassing wrapper jar) ==="
+            curl -fLsS "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" -o /tmp/gradle-bin.zip
+            rm -rf /tmp/gradle-dist && mkdir -p /tmp/gradle-dist
+            unzip -qo /tmp/gradle-bin.zip -d /tmp/gradle-dist
+            rm -f /tmp/gradle-bin.zip
+            GRADLE_BIN="/tmp/gradle-dist/gradle-${GRADLE_VER}/bin/gradle"
+          fi
+
           echo "=== Running official SDL3 Gradle assembleRelease (JDK 21, SDK 36) ==="
-          "$GRADLE_STAGE/gradlew" -p "$GRADLE_STAGE" assembleRelease --no-daemon --no-configuration-cache \
+          "$GRADLE_BIN" -p "$GRADLE_STAGE" assembleRelease --no-daemon --no-configuration-cache \
             -PblenderVersionName="5.3.0-bf-${CFG}" \
             -PblenderVersionCode="${{ inputs.version_code }}" \
             -PblenderMinSdk=31 \
@@ -303,7 +334,7 @@ jobs:
           OUT_APK="/tmp/00_Blender_Cloud_${CFG}.apk"
           cp "$BUILT_APK" "$OUT_APK"
 
-          # Strip Gradle's debug signature entries individually (avoids zip -d aborting on unmatched globs)
+          # Strip Gradle's debug signature entries individually
           for sigpat in 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/*.EC' 'META-INF/MANIFEST.MF'; do
             zip -qd "$OUT_APK" "$sigpat" 2>/dev/null || true
           done
