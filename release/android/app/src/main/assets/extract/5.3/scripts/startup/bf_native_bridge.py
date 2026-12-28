@@ -20,12 +20,14 @@ import bpy
 _POLL_INTERVAL = 0.04
 _REGISTERED = False
 _OP_INDEX = None  # Built lazily once Blender finishes registering all operators/add-ons
+_LAST_EDITOR_HINT = ""
 
 _TOOL_FOR_OP = {
     "G": "builtin.move",
     "R": "builtin.rotate",
     "S": "builtin.scale",
     "W": "builtin.select_box",
+    "C": "builtin.select_circle",
     "E": "builtin.extrude_region",
     "I": "builtin.inset_faces",
     "K": "builtin.knife",
@@ -183,6 +185,11 @@ _VOICE_ALIASES = {
     "rename": ("wm.call_panel", {"name": "TOPBAR_PT_name", "keep_open": False}),
     "render image": ("render.render", {"use_viewport": True}),
     "preferences": ("screen.userpref_show", {}),
+    "open preferences": ("screen.userpref_show", {}),
+    "settings": ("screen.userpref_show", {}),
+    "file menu": ("wm.call_menu", {"name": "TOPBAR_MT_file"}),
+    "edit menu": ("wm.call_menu", {"name": "TOPBAR_MT_edit"}),
+    "render menu": ("wm.call_menu", {"name": "TOPBAR_MT_render"}),
 }
 
 
@@ -380,7 +387,7 @@ def _exec_real_keymap(ctx, area, key_raw, ctrl, shift, alt):
     # activate Blender's real gizmo tools instead of trapping touch users in mouse-only modals!
     if area and area.type == "VIEW_3D":
         if not ctrl and not shift and not alt:
-            if k in ("W", "G", "R", "S"):
+            if k in ("W", "G", "R", "S", "C"):
                 if _set_tool(_TOOL_FOR_OP[k]):
                     return True, f"{k}: {_TOOL_FOR_OP[k].split('.')[-1].title()}"
             if k in ("E", "I", "K") and ctx.mode == "EDIT_MESH":
@@ -700,7 +707,39 @@ def _dispatch_command(cmd):
         pass
 
 
+def _update_editor_mode_hint():
+    global _LAST_EDITOR_HINT
+    try:
+        wm = getattr(bpy.context, "window_manager", None)
+        if not wm:
+            return
+        hint = "VIEW_3D"
+        # Check if Preferences or File Browser is open/dominant in any window
+        for win in wm.windows:
+            scr = getattr(win, "screen", None)
+            if not scr:
+                continue
+            areas = list(getattr(scr, "areas", ()))
+            if len(areas) == 1 and areas[0].type in ("PREFERENCES", "FILE_BROWSER"):
+                hint = "TEXT_UI"
+                break
+            for a in areas:
+                if a.type == "PREFERENCES" and a.width > 0 and a.height > 0:
+                    # Maximized Preferences area on Android replaces VIEW_3D
+                    has_v3d = any(x.type == "VIEW_3D" and x.width > 100 for x in areas)
+                    if not has_v3d:
+                        hint = "TEXT_UI"
+                        break
+        if hint != _LAST_EDITOR_HINT:
+            _LAST_EDITOR_HINT = hint
+            with open(_tmp_file("bf_editor_mode.txt"), "w", encoding="utf-8") as f:
+                f.write(hint)
+    except Exception:
+        pass
+
+
 def _poll_bf_queue():
+    _update_editor_mode_hint()
     qpath = _tmp_file("bf_cmd_queue.jsonl")
     if os.path.exists(qpath):
         work_path = qpath + ".work"
