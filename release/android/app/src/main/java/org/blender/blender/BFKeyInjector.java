@@ -12,17 +12,18 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 /**
- * Thread-safe SDL3 keyboard, shortcut, backspace & text injector for Blender Android.
- * V9:
- *   - Guards CMD mode against accidental multi-word English sentences (prevents firing 'C' Circle Select!).
- *   - Auto-confirms complete numeric transforms (SX1.5, RZ45, GZ5) with Enter so modal never sticks.
- *   - Adds sendBackspace(n) & sendClearTextField() for effortless Search/Rename editing.
+ * V11 Thread-safe SDL3 keyboard, shortcut, backspace & text injector for Blender Android.
+ * Key V11 fixes:
+ *   - Generous frame-safe timing for modal transforms: 150ms after G/R/S/E operator key,
+ *     100ms after X/Y/Z axis key, 85ms between digits, 150ms before auto-Enter.
+ *     Fixes SZ5 / SX1.5 / RX9 dropping axis or digits or staying stuck in modal!
+ *   - Smart CMD guard prevents English sentences from firing 'C' (Circle Select).
+ *   - Space, Backspace, Enter, ClearField, and ReplaceLastText helpers for Gboard-like flow.
  */
 public final class BFKeyInjector {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
-    // Valid multi-character Blender transform / axis / number sequences in CMD mode:
-    // e.g. GX, SX1.5, RZ-45, GZ5, S0.5, E2, XX, YY, ZZ, X1.5, -2.5, 90
+    // Valid multi-character Blender transform / axis / number sequences in CMD mode
     private static final Pattern VALID_TRANSFORM_SEQ =
         Pattern.compile("^(?:[GRSE][XYZ]{0,2}[-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)?|[XYZ]{1,2}[-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)?|[-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+))$");
 
@@ -55,17 +56,17 @@ public final class BFKeyInjector {
         }
         List<Step> steps = new ArrayList<>();
         long t = 0;
-        if (ctrl)  { steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, true, t));  t += 18; }
-        if (shift) { steps.add(new Step(KeyEvent.KEYCODE_SHIFT_LEFT, true, t)); t += 18; }
-        if (alt)   { steps.add(new Step(KeyEvent.KEYCODE_ALT_LEFT, true, t));   t += 18; }
+        if (ctrl)  { steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, true, t));  t += 22; }
+        if (shift) { steps.add(new Step(KeyEvent.KEYCODE_SHIFT_LEFT, true, t)); t += 22; }
+        if (alt)   { steps.add(new Step(KeyEvent.KEYCODE_ALT_LEFT, true, t));   t += 22; }
 
         steps.add(new Step(keyCode, true, t));
-        t += 26;
+        t += 32;
         steps.add(new Step(keyCode, false, t));
-        t += 18;
+        t += 22;
 
-        if (alt)   { steps.add(new Step(KeyEvent.KEYCODE_ALT_LEFT, false, t));   t += 14; }
-        if (shift) { steps.add(new Step(KeyEvent.KEYCODE_SHIFT_LEFT, false, t)); t += 14; }
+        if (alt)   { steps.add(new Step(KeyEvent.KEYCODE_ALT_LEFT, false, t));   t += 18; }
+        if (shift) { steps.add(new Step(KeyEvent.KEYCODE_SHIFT_LEFT, false, t)); t += 18; }
         if (ctrl)  { steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, false, t)); }
 
         scheduleSteps(steps);
@@ -84,9 +85,9 @@ public final class BFKeyInjector {
         long t = 0;
         for (int i = 0; i < safeCount; i++) {
             steps.add(new Step(KeyEvent.KEYCODE_DEL, true, t));
-            t += 16;
+            t += 20;
             steps.add(new Step(KeyEvent.KEYCODE_DEL, false, t));
-            t += 18;
+            t += 22;
         }
         scheduleSteps(steps);
     }
@@ -97,19 +98,15 @@ public final class BFKeyInjector {
         }
         List<Step> steps = new ArrayList<>();
         long t = 0;
-        steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, true, t));  t += 18;
-        steps.add(new Step(KeyEvent.KEYCODE_A, true, t));          t += 24;
-        steps.add(new Step(KeyEvent.KEYCODE_A, false, t));         t += 18;
-        steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, false, t)); t += 24;
-        steps.add(new Step(KeyEvent.KEYCODE_DEL, true, t));        t += 24;
+        steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, true, t));  t += 22;
+        steps.add(new Step(KeyEvent.KEYCODE_A, true, t));          t += 28;
+        steps.add(new Step(KeyEvent.KEYCODE_A, false, t));         t += 22;
+        steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, false, t)); t += 30;
+        steps.add(new Step(KeyEvent.KEYCODE_DEL, true, t));        t += 28;
         steps.add(new Step(KeyEvent.KEYCODE_DEL, false, t));
         scheduleSteps(steps);
     }
 
-    /**
-     * Checks if a raw string is a safe Blender shortcut/transform sequence for CMD mode.
-     * Prevents random English words ("Add cube", "Resolution") from firing 'C' (Circle Select) etc.
-     */
     public static boolean isValidShortcutSequence(String raw) {
         if (raw == null) return false;
         String cleaned = normalizeSequence(raw);
@@ -120,9 +117,25 @@ public final class BFKeyInjector {
         return VALID_TRANSFORM_SEQ.matcher(cleaned).matches();
     }
 
+    public static boolean isTransformStartWithoutNumber(String raw) {
+        if (raw == null) return false;
+        String c = normalizeSequence(raw);
+        if (c.isEmpty()) return false;
+        char first = c.charAt(0);
+        if (first != 'G' && first != 'R' && first != 'S' && first != 'E') {
+            return false;
+        }
+        for (int i = 0; i < c.length(); i++) {
+            if (c.charAt(i) >= '0' && c.charAt(i) <= '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static String normalizeSequence(String raw) {
         String cleaned = raw.trim().replaceAll("\\s+", "").toUpperCase(Locale.US);
-        // Normalize common handwriting ambiguity: "5X1.5" -> "SX1.5"
+        // Common handwriting fixes: "5X1.5" -> "SX1.5", "5Z5" -> "SZ5", "S25" -> keep if digit
         if (cleaned.length() >= 2 && cleaned.charAt(0) == '5' &&
             (cleaned.charAt(1) == 'X' || cleaned.charAt(1) == 'Y' || cleaned.charAt(1) == 'Z')) {
             cleaned = "S" + cleaned.substring(1);
@@ -131,8 +144,8 @@ public final class BFKeyInjector {
     }
 
     /**
-     * Sends a validated shortcut or transform sequence (e.g. "G", "Ctrl+R", "SX1.5", "RZ45").
-     * When autoEnter is true and sequence ends with a digit, sends Enter to cleanly confirm modal!
+     * Sends a validated shortcut or transform sequence (e.g. "G", "Ctrl+R", "SX1.5", "SZ5", "RX9").
+     * Uses frame-safe spacing so Blender's SDL3 modal operator never drops axis/digits/Enter.
      */
     public static String sendCommandSequence(String raw, boolean ctrl, boolean shift, boolean alt, boolean autoEnter) {
         if (SDLActivity.mBrokenLibraries || raw == null) {
@@ -153,7 +166,7 @@ public final class BFKeyInjector {
             return "";
         }
 
-        // Multi-character sequence (e.g. SX1.5, RZ45, GZ-2, GX, XX)
+        // Multi-character sequence (e.g. SX1.5, SZ5, RX9, GZ-2, GX)
         List<Step> steps = new ArrayList<>();
         long t = 0;
         boolean endsWithDigit = false;
@@ -167,27 +180,34 @@ public final class BFKeyInjector {
                 continue;
             }
             if (i == 0 && (ctrl || shift || alt)) {
-                if (ctrl)  { steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, true, t));  t += 16; }
-                if (shift) { steps.add(new Step(KeyEvent.KEYCODE_SHIFT_LEFT, true, t)); t += 16; }
-                if (alt)   { steps.add(new Step(KeyEvent.KEYCODE_ALT_LEFT, true, t));   t += 16; }
-                steps.add(new Step(kc, true, t));  t += 26;
-                steps.add(new Step(kc, false, t)); t += 18;
-                if (alt)   { steps.add(new Step(KeyEvent.KEYCODE_ALT_LEFT, false, t));   t += 14; }
-                if (shift) { steps.add(new Step(KeyEvent.KEYCODE_SHIFT_LEFT, false, t)); t += 14; }
-                if (ctrl)  { steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, false, t));  t += 24; }
+                if (ctrl)  { steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, true, t));  t += 20; }
+                if (shift) { steps.add(new Step(KeyEvent.KEYCODE_SHIFT_LEFT, true, t)); t += 20; }
+                if (alt)   { steps.add(new Step(KeyEvent.KEYCODE_ALT_LEFT, true, t));   t += 20; }
+                steps.add(new Step(kc, true, t));  t += 30;
+                steps.add(new Step(kc, false, t)); t += 22;
+                if (alt)   { steps.add(new Step(KeyEvent.KEYCODE_ALT_LEFT, false, t));   t += 16; }
+                if (shift) { steps.add(new Step(KeyEvent.KEYCODE_SHIFT_LEFT, false, t)); t += 16; }
+                if (ctrl)  { steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, false, t));  t += 120; }
             } else {
                 steps.add(new Step(kc, true, t));
-                t += 24;
+                t += 30;
                 steps.add(new Step(kc, false, t));
-                t += 38;
+                // Frame-safe pause so Blender enters modal / locks axis before next key arrives!
+                if (i == 0 && (c == 'G' || c == 'R' || c == 'S' || c == 'E')) {
+                    t += 150;
+                } else if (c == 'X' || c == 'Y' || c == 'Z') {
+                    t += 100;
+                } else {
+                    t += 85;
+                }
             }
             sent.append(c);
         }
 
         if (autoEnter && endsWithDigit && !steps.isEmpty()) {
-            t += 28;
+            t += 140;
             steps.add(new Step(KeyEvent.KEYCODE_ENTER, true, t));
-            t += 26;
+            t += 35;
             steps.add(new Step(KeyEvent.KEYCODE_ENTER, false, t));
         }
 
@@ -197,9 +217,6 @@ public final class BFKeyInjector {
         return sent.toString();
     }
 
-    /**
-     * Commits text into Blender's focused text input box (Search / Rename).
-     */
     public static void sendText(String text) {
         if (SDLActivity.mBrokenLibraries || text == null || text.isEmpty()) {
             return;
@@ -212,9 +229,6 @@ public final class BFKeyInjector {
         });
     }
 
-    /**
-     * Replaces previously typed characters with replacement text (for Alt candidate chips in TXT mode).
-     */
     public static void replaceLastText(int deleteCount, String newText) {
         if (SDLActivity.mBrokenLibraries || newText == null || newText.isEmpty()) {
             return;
@@ -224,11 +238,11 @@ public final class BFKeyInjector {
         int safeDel = Math.min(Math.max(0, deleteCount), 40);
         for (int i = 0; i < safeDel; i++) {
             steps.add(new Step(KeyEvent.KEYCODE_DEL, true, t));
-            t += 14;
-            steps.add(new Step(KeyEvent.KEYCODE_DEL, false, t));
             t += 16;
+            steps.add(new Step(KeyEvent.KEYCODE_DEL, false, t));
+            t += 18;
         }
-        t += 20;
+        t += 28;
         steps.add(new Step(newText, t));
         scheduleSteps(steps);
     }
