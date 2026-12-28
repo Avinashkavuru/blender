@@ -779,11 +779,15 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
     private void populateCandidateChips(List<RecognitionCandidate> cands, final String committedText) {
         candidateStrip.removeAllViews();
-        int limit = Math.min(3, cands.size());
-        for (int i = 0; i < limit; i++) {
+        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
+        int added = 0;
+        for (int i = 0; i < cands.size() && added < 3; i++) {
             final String rawText = cands.get(i).getText().trim();
             if (rawText.isEmpty()) continue;
             final String display = textInputMode ? rawText : BFKeyInjector.sanitizeCmdCandidate(rawText);
+            String dedupKey = display.toLowerCase(java.util.Locale.US);
+            if (!seen.add(dedupKey)) continue;
+            added++;
             final boolean isAlreadyActive = display.equalsIgnoreCase(committedText);
             TextView chip = makeBtn(display, isAlreadyActive ? "#254E8A" : "#1E2534", "#FFFFFF", 10, 12, v -> {
                 // Never double-type when user taps the already-committed active chip!
@@ -911,7 +915,13 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         padVisible = visible;
         padContainer.setVisibility(visible ? View.VISIBLE : View.GONE);
         floatingKeysBtn.setVisibility(visible ? View.GONE : View.VISIBLE);
-        if (!visible) {
+        if (visible) {
+            // Auto-switch to TXT mode if Preferences or File Browser is currently open!
+            if (BFBlenderBridge.isTextUiActive() && !textInputMode) {
+                showTab(false);
+                setTextInputMode(true, false);
+            }
+        } else {
             cancelPendingRecognize();
             inkCanvas.clearInk();
             candidateStrip.removeAllViews();
