@@ -390,18 +390,47 @@ public final class BFVoiceController {
         return steps;
     }
 
-    private void executeChainedSteps(String rawSpoken, boolean speakAck) {
-        String norm = normalizeSpokenText(rawSpoken);
-        List<String> steps = splitMultiStepCommands(norm);
-        for (int i = 0; i < steps.size(); i++) {
-            final String stepCmd = steps.get(i);
-            final boolean isLast = (i == steps.size() - 1);
+    /**
+     * Public entry point used by BOTH Voice MIC and the Clipboard Paste/Run Panel!
+     * Supports single commands, chained sentences ("add cube then size 4 by 2 by 0.2"),
+     * AND multi-line batches copied from notes/chat (strips leading "1. ", "- ", etc.).
+     */
+    public void executeCommandText(String rawText, boolean speakAck) {
+        if (rawText == null || rawText.trim().isEmpty()) {
+            return;
+        }
+        String[] rawLines = rawText.split("[\\r\\n]+");
+        List<String> allSteps = new ArrayList<>();
+        for (String line : rawLines) {
+            String cleaned = line.trim();
+            if (cleaned.isEmpty() || cleaned.startsWith("#") || cleaned.startsWith("//")) {
+                continue;
+            }
+            // Strip optional list prefixes like "1. ", "2) ", "- ", "* ", "• "
+            cleaned = cleaned.replaceFirst("^(?:\\d+[.)]\\s+|[-*•]\\s+)", "").trim();
+            if (cleaned.isEmpty()) {
+                continue;
+            }
+            String norm = normalizeSpokenText(cleaned);
+            allSteps.addAll(splitMultiStepCommands(norm));
+        }
+        if (allSteps.isEmpty()) {
+            return;
+        }
+        long stepGapMs = (allSteps.size() > 3) ? 480L : 300L;
+        for (int i = 0; i < allSteps.size(); i++) {
+            final String stepCmd = allSteps.get(i);
+            final boolean isLast = (i == allSteps.size() - 1);
             if (i == 0) {
                 tryExecuteUniversalCommand(stepCmd, isLast && speakAck);
             } else {
-                handler.postDelayed(() -> tryExecuteUniversalCommand(stepCmd, isLast && speakAck), i * 280L);
+                handler.postDelayed(() -> tryExecuteUniversalCommand(stepCmd, isLast && speakAck), i * stepGapMs);
             }
         }
+    }
+
+    private void executeChainedSteps(String rawSpoken, boolean speakAck) {
+        executeCommandText(rawSpoken, speakAck);
     }
 
     public boolean tryExecuteUniversalCommand(String rawSpoken, boolean speakAck) {
