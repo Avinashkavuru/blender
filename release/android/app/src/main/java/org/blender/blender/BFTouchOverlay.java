@@ -13,6 +13,7 @@ import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -70,6 +71,10 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private final int screenH;
 
     private TextView floatingKeysBtn;
+    private LinearLayout hudPill;
+    private TextView hudIconView;
+    private TextView hudTextView;
+    private TextView hudStopBtn;
 
     private LinearLayout padContainer;
     private TextView modeToggleBtn;
@@ -129,6 +134,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         this.voiceController = new BFVoiceController(activity, this);
 
         buildTopLeftKeysButton(rootLayout);
+        buildFloatingHudPill(rootLayout);
         buildPadPanel(rootLayout);
         SDLActivity.bfTextInputHook = this;
         initMlKitDigitalInk();
@@ -140,12 +146,24 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             statusTextView.setText("");
             statusTextView.setVisibility(View.GONE);
         }
+        if (hudPill != null) {
+            if (!isListeningNow) {
+                hudPill.setVisibility(View.GONE);
+            } else if (!padVisible) {
+                showHudPill("●", "#38BDF8", "Listening...", "#E0F2FE", true);
+            }
+        }
     }
 
     private void pollBridgeFeedback() {
         String st = BFBlenderBridge.consumeStatus();
-        if (st != null && !st.isEmpty()) {
-            flashStatus(st);
+        if (st == null || st.isEmpty()) return;
+        if (st.startsWith("OK|")) {
+            flashFeedback(st.substring(3).trim(), BFVoiceController.STATUS_OK);
+        } else if (st.startsWith("ERR|")) {
+            flashFeedback(st.substring(4).trim(), BFVoiceController.STATUS_ERR);
+        } else {
+            flashFeedback(st, BFVoiceController.STATUS_INFO);
         }
     }
 
@@ -184,6 +202,8 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         tv.setMinimumHeight(0);
         tv.setPadding(dp(4), 0, dp(4), 0);
         tv.setMaxLines(1);
+        tv.setFocusable(false);
+        tv.setFocusableInTouchMode(false);
         tv.setBackground(roundedBg(bgHex, 7, "#475569"));
         if (minSp < maxSp) {
             tv.setAutoSizeTextTypeUniformWithConfiguration(minSp, maxSp, 1, TypedValue.COMPLEX_UNIT_SP);
@@ -254,6 +274,71 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 return false;
             }
         });
+    }
+
+
+    /**
+     * High-visibility Floating Voice Feedback Pill (visible when keyboard is CLOSED!):
+     *   - BIG Bright Green ✓ (#22C55E) on command success
+     *   - BIG Bright Yellow ✕ (#FACC15) on unrecognized / failed command (never dark red/black!)
+     *   - Compact STOP button when continuous MIC is active so user never needs to reopen KEYS!
+     */
+    private void buildFloatingHudPill(ViewGroup rootLayout) {
+        hudPill = new LinearLayout(activity);
+        hudPill.setOrientation(LinearLayout.HORIZONTAL);
+        hudPill.setGravity(Gravity.CENTER_VERTICAL);
+        hudPill.setBackground(roundedBg("#E8131A26", 14, "#38BDF8"));
+        hudPill.setPadding(dp(10), dp(4), dp(8), dp(4));
+        hudPill.setVisibility(View.GONE);
+        hudPill.setFocusable(false);
+
+        hudIconView = new TextView(activity);
+        hudIconView.setText("✓");
+        hudIconView.setTextColor(Color.parseColor("#22C55E"));
+        hudIconView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        hudIconView.setTypeface(Typeface.DEFAULT_BOLD);
+        hudIconView.setIncludeFontPadding(false);
+        hudIconView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        icLp.rightMargin = dp(7);
+        hudPill.addView(hudIconView, icLp);
+
+        hudTextView = new TextView(activity);
+        hudTextView.setText("");
+        hudTextView.setTextColor(Color.parseColor("#FFFFFF"));
+        hudTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        hudTextView.setTypeface(Typeface.DEFAULT_BOLD);
+        hudTextView.setIncludeFontPadding(false);
+        hudTextView.setSingleLine(true);
+        hudTextView.setMaxWidth(dp(260));
+        LinearLayout.LayoutParams txLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        txLp.rightMargin = dp(8);
+        hudPill.addView(hudTextView, txLp);
+
+        hudStopBtn = makeBtn("STOP", "#0284C7", "#FFFFFF", 10, 12, v -> voiceController.stopListening());
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(dp(48), dp(24));
+        hudPill.addView(hudStopBtn, stLp);
+
+        RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.addRule(RelativeLayout.CENTER_HORIZONTAL);
+        lp.addRule(RelativeLayout.ALIGN_PARENT_TOP);
+        lp.topMargin = dp(28);
+        rootLayout.addView(hudPill, lp);
+    }
+
+    private void showHudPill(String icon, String iconHex, String text, String textHex, boolean showStop) {
+        if (hudPill == null) return;
+        hudIconView.setText(icon);
+        hudIconView.setTextColor(Color.parseColor(iconHex));
+        hudTextView.setText(text != null ? text : "");
+        hudTextView.setTextColor(Color.parseColor(textHex));
+        hudStopBtn.setVisibility(showStop ? View.VISIBLE : View.GONE);
+        String borderHex = "#22C55E".equals(iconHex) ? "#22C55E" : ("#FACC15".equals(iconHex) ? "#FACC15" : "#38BDF8");
+        hudPill.setBackground(roundedBg("#EB131A26", 14, borderHex));
+        hudPill.setVisibility(View.VISIBLE);
     }
 
     private void buildPadPanel(ViewGroup rootLayout) {
@@ -790,8 +875,12 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             added++;
             final boolean isAlreadyActive = display.equalsIgnoreCase(committedText);
             TextView chip = makeBtn(display, isAlreadyActive ? "#254E8A" : "#1E2534", "#FFFFFF", 10, 12, v -> {
-                // Never double-type when user taps the already-committed active chip!
+                // In TXT mode: tapping the active blue chip re-inserts it (great when user places cursor after writing!),
+                // while tapping an alternate chip replaces the previous chunk cleanly!
                 if (textInputMode && display.equals(lastCommittedChunk)) {
+                    BFKeyInjector.sendText(display);
+                    currentWordBuffer = currentWordBuffer + display;
+                    flashFeedback(display, BFVoiceController.STATUS_OK);
                     return;
                 }
                 dispatchRecognized(display, true);
@@ -916,12 +1005,17 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         padContainer.setVisibility(visible ? View.VISIBLE : View.GONE);
         floatingKeysBtn.setVisibility(visible ? View.GONE : View.VISIBLE);
         if (visible) {
-            // Auto-switch to TXT mode if Preferences or File Browser is currently open!
+            if (hudPill != null) {
+                hudPill.setVisibility(View.GONE);
+            }
             if (BFBlenderBridge.isTextUiActive() && !textInputMode) {
                 showTab(false);
                 setTextInputMode(true, false);
             }
         } else {
+            if (hudPill != null && voiceController != null && voiceController.isListening()) {
+                showHudPill("●", "#38BDF8", "Listening...", "#E0F2FE", true);
+            }
             cancelPendingRecognize();
             inkCanvas.clearInk();
             candidateStrip.removeAllViews();
@@ -935,19 +1029,52 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     }
 
     private void flashStatus(String msg) {
+        int kind = (msg != null && msg.startsWith("✓")) ? BFVoiceController.STATUS_OK : BFVoiceController.STATUS_INFO;
+        String clean = (msg != null && msg.startsWith("✓ ")) ? msg.substring(2) : msg;
+        flashFeedback(clean, kind);
+    }
+
+    private void flashFeedback(String msg, int statusKind) {
         handler.post(() -> {
             handler.removeCallbacks(clearStatusTask);
+            boolean isOk = (statusKind == BFVoiceController.STATUS_OK);
+            boolean isErr = (statusKind == BFVoiceController.STATUS_ERR);
+            String prefix = isOk ? "✓ " : (isErr ? "✕ " : "");
+            String textColor = isOk ? "#4ADE80" : (isErr ? "#FACC15" : "#E0F2FE");
+
+            if (isOk && padContainer != null) {
+                try {
+                    padContainer.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                } catch (Throwable ignored) {}
+            }
+
             if (statusTextView != null) {
                 if (msg == null || msg.isEmpty()) {
                     statusTextView.setText("");
                     statusTextView.setVisibility(View.GONE);
                 } else {
-                    statusTextView.setText(msg);
+                    statusTextView.setTextColor(Color.parseColor(textColor));
+                    statusTextView.setText(prefix + msg);
                     statusTextView.setVisibility(View.VISIBLE);
                 }
             }
-            if (!voiceController.isListening() && msg != null && !msg.isEmpty()) {
-                handler.postDelayed(clearStatusTask, 2600);
+
+            // When keyboard is CLOSED, show the high-contrast Floating Voice Pill!
+            if (!padVisible && hudPill != null) {
+                boolean micOn = voiceController != null && voiceController.isListening();
+                if (msg != null && !msg.isEmpty()) {
+                    String icon = isOk ? "✓" : (isErr ? "✕" : "●");
+                    String iconHex = isOk ? "#22C55E" : (isErr ? "#FACC15" : "#38BDF8");
+                    showHudPill(icon, iconHex, msg, textColor, micOn);
+                } else if (micOn) {
+                    showHudPill("●", "#38BDF8", "Listening...", "#E0F2FE", true);
+                } else {
+                    hudPill.setVisibility(View.GONE);
+                }
+            }
+
+            if (msg != null && !msg.isEmpty()) {
+                handler.postDelayed(clearStatusTask, isErr ? 3000 : 2200);
             }
         });
     }
@@ -966,16 +1093,16 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     }
 
     @Override
-    public void onVoiceStateChanged(boolean active, String statusText) {
+    public void onVoiceStateChanged(boolean active, String statusText, int statusKind) {
         handler.post(() -> {
             if (padMicBtn != null) {
                 padMicBtn.setText(active ? "STOP" : "MIC");
                 padMicBtn.setBackground(roundedBg(
-                    active ? "#DC2626" : "#233042",
+                    active ? "#0284C7" : "#233042",
                     7,
-                    active ? "#FCA5A5" : "#475569"));
+                    active ? "#7DD3FC" : "#475569"));
             }
-            flashStatus(statusText);
+            flashFeedback(statusText, statusKind);
         });
     }
 
