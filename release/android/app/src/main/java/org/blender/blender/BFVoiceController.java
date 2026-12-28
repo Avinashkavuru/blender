@@ -21,24 +21,24 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * V11 Reliable Inline Voice Command Engine for Blender Android.
- * Exact fixes from video_2.mp4:
- *   1. Fixed SpeechRecognizer Error 13 (ERROR_LANGUAGE_NOT_SUPPORTED):
- *      No longer forces hardcoded "en-US"! Uses device default language first,
- *      with automatic fallback retry to Locale.getDefault() / "en-IN" if Error 12/13 occurs.
- *   2. Removed startActivityForResult() popup fallback:
- *      BlenderActivity uses launchMode="singleInstance", which breaks startActivityForResult
- *      and splits Google Voice into a separate background task! Everything now stays cleanly
- *      inline inside Blender with zero task-switching or freezes.
- *   3. Also supports TXT mode dictation when user is in a Blender search/text box!
+ * V12 Continuous On-Demand Voice Command Engine for Blender Android.
+ * Key V12 upgrades:
+ *   1. CONTINUOUS MODE: stays ON and automatically restarts listening after every command
+ *      or silence until the user explicitly taps STOP!
+ *   2. AUTO-RECOVERY from Android 12-17 Mic Error 11 (ERROR_SERVER_DISCONNECTED) & Error 5
+ *      (ERROR_CLIENT): cleanly tears down recognizer, waits 500ms, and re-binds seamlessly.
+ *   3. FIXED NO-SPACE AXIS REGEX: "Scale X1", "Scale X5", "Scale Y9", "Scale Z10" ALL extract
+ *      both the axis AND the exact number (previously \b failed on "x1"!).
+ *   4. DIRECT PYTHON BRIDGE EXECUTION: "Add a cube", "Add sphere", "Scale Z 10", "Wireframe",
+ *      "Solid", "Sidebar", "Toolbar", "Reset scale" run directly & accurately inside Blender!
  */
 public final class BFVoiceController {
     public static final int REQ_RECORD_AUDIO = 9401;
     private static final String TAG = "BFVoice";
-    private static final long LISTEN_WATCHDOG_MS = 7500L;
+    private static final long LISTEN_WATCHDOG_MS = 10000L;
 
     public interface Listener {
-        void onVoiceStateChanged(boolean listening, String statusText);
+        void onVoiceStateChanged(boolean active, String statusText);
         void onToggleKeyboardRequested(boolean open);
         boolean isTextDictationMode();
         void onDictatedText(String text);
@@ -50,31 +50,26 @@ public final class BFVoiceController {
     private SpeechRecognizer recognizer;
     private TextToSpeech tts;
     private boolean ttsReady = false;
-    private boolean speakEnabled = true;
-    private boolean listening = false;
+    private boolean speakEnabled = false; // Silent by default in continuous mode so mic never hears TTS; long-press MIC to enable
+    private boolean continuousActive = false;
+    private boolean sessionListening = false;
     private boolean pendingStartAfterPermission = false;
-    private int langAttempt = 0; // 0 = system default (no EXTRA_LANGUAGE), 1 = Locale.getDefault(), 2 = en-IN
+    private int consecutiveHardErrors = 0;
     private String lastPartialText = "";
 
-    private static final Pattern NUMBER_PAT = Pattern.compile("(-?\\d+(?:\\.\\d+)?)");
+    // Matches axis even when glued to digits: "scale x5", "scale y9", "scale z10", "scale x 1.5", "rotate z-45"
+    private static final Pattern AXIS_PAT =
+        Pattern.compile("\\b(?:(x|ex|eggs)|(y|why)|(z|zed|zee))(?=[\\s\\d.+-]|$)");
+    private static final Pattern NUMBER_PAT =
+        Pattern.compile("(-?\\d+(?:\\.\\d+)?)");
 
     private final Runnable listenWatchdog = this::onWatchdogTimeout;
+    private final Runnable restartSessionTask = this::startSessionNow;
 
     public BFVoiceController(Activity activity, Listener listener) {
         this.activity = activity;
         this.listener = listener;
         initTts();
-    }
-
-    private void onWatchdogTimeout() {
-        if (!listening) return;
-        String captured = lastPartialText != null ? lastPartialText.trim() : "";
-        cancelInlineOnly();
-        if (!captured.isEmpty()) {
-            handleSpokenResult(captured);
-        } else {
-            notifyState(false, "Voice timeout — tap MIC");
-        }
     }
 
     private void initTts() {
@@ -85,7 +80,7 @@ public final class BFVoiceController {
                     if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
                         tts.setLanguage(Locale.US);
                     }
-                    tts.setSpeechRate(1.15f);
+                    tts.setSpeechRate(1.2f);
                     ttsReady = true;
                 }
             });
@@ -102,18 +97,18 @@ public final class BFVoiceController {
         speakEnabled = !speakEnabled;
         if (speakEnabled) {
             speak("Voice feedback on");
-            notifyState(listening, "TTS On");
+            notifyState(continuousActive, "TTS On");
         } else {
-            notifyState(listening, "TTS Muted");
+            notifyState(continuousActive, "TTS Off");
         }
     }
 
     public boolean isListening() {
-        return listening;
+        return continuousActive;
     }
 
     public void toggleListening() {
-        if (listening) {
+        if (continuousActive) {
             String captured = lastPartialText != null ? lastPartialText.trim() : "";
             stopListening();
             if (!captured.isEmpty()) {
@@ -128,16 +123,20 @@ public final class BFVoiceController {
             notifyState(false, "Allow Mic permission...");
             return;
         }
-        langAttempt = 0;
-        startListeningInternal();
+        continuousActive = true;
+        consecutiveHardErrors = 0;
+        notifyState(true, "MIC ON — Speak...");
+        scheduleRestart(120);
     }
 
     public void onPermissionResult(int requestCode, boolean granted) {
         if (requestCode == REQ_RECORD_AUDIO && pendingStartAfterPermission) {
             pendingStartAfterPermission = false;
             if (granted) {
-                langAttempt = 0;
-                startListeningInternal();
+                continuousActive = true;
+                consecutiveHardErrors = 0;
+                notifyState(true, "MIC ON — Speak...");
+                scheduleRestart(120);
             } else {
                 notifyState(false, "Mic permission denied");
             }
@@ -145,68 +144,114 @@ public final class BFVoiceController {
     }
 
     public boolean onActivityResult(int requestCode, int resultCode, Intent data) {
-        // Kept for binary/source compatibility with BlenderActivity.java; inline recognizer needs no activity result.
         return false;
     }
 
-    private void startListeningInternal() {
-        lastPartialText = "";
+    private void scheduleRestart(long delayMs) {
+        handler.removeCallbacks(restartSessionTask);
+        if (!continuousActive) return;
+        handler.postDelayed(restartSessionTask, delayMs);
+    }
+
+    private void onWatchdogTimeout() {
+        if (!sessionListening) return;
+        String captured = lastPartialText != null ? lastPartialText.trim() : "";
+        teardownRecognizer();
+        if (!captured.isEmpty()) {
+            handleSpokenResult(captured);
+        }
+        if (continuousActive) {
+            scheduleRestart(450);
+        }
+    }
+
+    private void teardownRecognizer() {
+        sessionListening = false;
         handler.removeCallbacks(listenWatchdog);
+        if (recognizer != null) {
+            try { recognizer.cancel(); } catch (Throwable ignored) {}
+            try { recognizer.destroy(); } catch (Throwable ignored) {}
+            recognizer = null;
+        }
+    }
+
+    private void startSessionNow() {
+        if (!continuousActive) return;
+        lastPartialText = "";
+        teardownRecognizer();
 
         try {
             if (!SpeechRecognizer.isRecognitionAvailable(activity)) {
+                continuousActive = false;
                 notifyState(false, "Enable Google Speech in Settings");
                 return;
-            }
-            if (recognizer != null) {
-                try { recognizer.destroy(); } catch (Throwable ignored) {}
-                recognizer = null;
             }
             recognizer = SpeechRecognizer.createSpeechRecognizer(activity);
             recognizer.setRecognitionListener(new RecognitionListener() {
                 @Override public void onReadyForSpeech(Bundle params) {
-                    listening = true;
-                    notifyState(true, "Speak now...");
+                    if (!continuousActive) return;
+                    sessionListening = true;
+                    consecutiveHardErrors = 0;
+                    notifyState(true, "Listening...");
                 }
                 @Override public void onBeginningOfSpeech() {
+                    if (!continuousActive) return;
                     notifyState(true, "Hearing...");
                 }
                 @Override public void onRmsChanged(float rmsdB) {}
                 @Override public void onBufferReceived(byte[] buffer) {}
-                @Override public void onEndOfSpeech() {
-                    notifyState(true, "Processing...");
-                }
+                @Override public void onEndOfSpeech() {}
                 @Override public void onError(int error) {
                     String partial = lastPartialText != null ? lastPartialText.trim() : "";
-                    cancelInlineOnly();
+                    teardownRecognizer();
                     if (!partial.isEmpty()) {
                         handleSpokenResult(partial);
+                    }
+                    if (!continuousActive) return;
+
+                    // Soft silence/no-match errors: restart cleanly without nagging!
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                        consecutiveHardErrors = 0;
+                        scheduleRestart(350);
                         return;
                     }
-                    // Auto-retry with alternate language tag on Error 12 (LANG_UNAVAILABLE) or 13 (LANG_NOT_SUPPORTED)
-                    if ((error == 12 || error == 13) && langAttempt < 2) {
-                        langAttempt++;
-                        Log.w(TAG, "Speech error " + error + " -> retrying inline with attempt " + langAttempt);
-                        handler.postDelayed(BFVoiceController.this::startListeningInternal, 150);
+
+                    // Transient Android 12-17 service disconnects (Error 11, Error 5, Error 8):
+                    // Auto-recover smoothly up to 5 times!
+                    consecutiveHardErrors++;
+                    if (consecutiveHardErrors <= 5 &&
+                        (error == 11 || error == SpeechRecognizer.ERROR_CLIENT ||
+                         error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                         error == SpeechRecognizer.ERROR_SERVER)) {
+                        Log.w(TAG, "Recovering from SpeechRecognizer error " + error + " (try " + consecutiveHardErrors + ")");
+                        notifyState(true, "Reconnecting mic...");
+                        scheduleRestart(550);
                         return;
                     }
+
+                    // Hard failure (e.g. mic hardware locked by screen recorder or no permission)
+                    continuousActive = false;
                     notifyState(false, errorLabel(error));
                 }
                 @Override public void onResults(Bundle results) {
-                    cancelInlineOnly();
+                    teardownRecognizer();
                     ArrayList<String> matches = results != null
                         ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         : null;
-                    if (matches != null && !matches.isEmpty()) {
-                        handleSpokenResult(matches.get(0));
-                    } else if (!lastPartialText.isEmpty()) {
-                        handleSpokenResult(lastPartialText);
-                    } else {
-                        notifyState(false, "No speech heard");
+                    String spoken = (matches != null && !matches.isEmpty())
+                        ? matches.get(0)
+                        : lastPartialText;
+                    if (spoken != null && !spoken.trim().isEmpty()) {
+                        handleSpokenResult(spoken.trim());
+                    }
+                    if (continuousActive) {
+                        // Brief pause (longer if TTS is on so mic doesn't hear itself) then keep listening!
+                        scheduleRestart(speakEnabled ? 1100 : 420);
                     }
                 }
                 @Override public void onPartialResults(Bundle partialResults) {
-                    if (partialResults == null) return;
+                    if (!continuousActive || partialResults == null) return;
                     ArrayList<String> partial = partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                     if (partial != null && !partial.isEmpty()) {
                         String text = partial.get(0);
@@ -227,43 +272,28 @@ public final class BFVoiceController {
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L);
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L);
 
-            // Attempt 0: omit EXTRA_LANGUAGE completely so Android uses device's active installed voice model!
-            if (langAttempt == 1) {
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
-            } else if (langAttempt == 2) {
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN");
-            }
-
-            listening = true;
-            notifyState(true, "Listening...");
+            sessionListening = true;
             recognizer.startListening(intent);
             handler.postDelayed(listenWatchdog, LISTEN_WATCHDOG_MS);
         } catch (Throwable t) {
-            Log.e(TAG, "Inline speech start failed", t);
-            cancelInlineOnly();
-            notifyState(false, "Mic error — check Voice Input");
-        }
-    }
-
-    private void cancelInlineOnly() {
-        listening = false;
-        handler.removeCallbacks(listenWatchdog);
-        if (recognizer != null) {
-            try { recognizer.cancel(); } catch (Throwable ignored) {}
+            Log.e(TAG, "Speech start failed", t);
+            teardownRecognizer();
+            continuousActive = false;
+            notifyState(false, "Mic error — tap MIC");
         }
     }
 
     public void stopListening() {
-        cancelInlineOnly();
-        notifyState(false, "");
+        continuousActive = false;
+        handler.removeCallbacks(restartSessionTask);
+        teardownRecognizer();
+        notifyState(false, "MIC stopped");
     }
 
     public void destroy() {
-        cancelInlineOnly();
-        if (recognizer != null) {
-            try { recognizer.destroy(); } catch (Throwable ignored) {}
-            recognizer = null;
-        }
+        continuousActive = false;
+        handler.removeCallbacks(restartSessionTask);
+        teardownRecognizer();
         if (tts != null) {
             try { tts.stop(); tts.shutdown(); } catch (Throwable ignored) {}
             tts = null;
@@ -280,25 +310,27 @@ public final class BFVoiceController {
         }
     }
 
-    private void notifyState(boolean isListening, String text) {
+    private void notifyState(boolean active, String text) {
         if (listener != null) {
-            listener.onVoiceStateChanged(isListening, text);
+            listener.onVoiceStateChanged(active, text);
         }
     }
 
     private void handleSpokenResult(String rawSpoken) {
-        if (rawSpoken == null || rawSpoken.trim().isEmpty()) {
-            notifyState(false, "No speech heard");
+        if (rawSpoken == null || rawSpoken.trim().isEmpty()) return;
+        String lower = rawSpoken.toLowerCase(Locale.US).trim();
+        // Voice stop phrase so user can stop hands-free too!
+        if (lower.equals("stop mic") || lower.equals("stop listening") || lower.equals("mic off")) {
+            stopListening();
             return;
         }
-        // If user is currently in TXT mode (Search / Rename), dictate text directly!
         if (listener != null && listener.isTextDictationMode()) {
             listener.onDictatedText(rawSpoken.trim());
-            notifyState(false, "✓ " + rawSpoken.trim());
+            notifyState(continuousActive, "✓ " + rawSpoken.trim());
             return;
         }
         if (!tryExecuteNaturalCommand(rawSpoken, true)) {
-            notifyState(false, "Unknown: " + rawSpoken);
+            notifyState(continuousActive, "Heard: " + rawSpoken);
         }
     }
 
@@ -309,6 +341,7 @@ public final class BFVoiceController {
         String norm = normalizeSpokenText(rawSpoken);
         Log.i(TAG, "Command parse: '" + rawSpoken + "' -> '" + norm + "'");
 
+        // 1. Keyboard open/close
         if (norm.contains("open keyboard") || norm.contains("show keyboard")) {
             if (listener != null) listener.onToggleKeyboardRequested(true);
             ack("Keyboard opened", speakAck);
@@ -320,6 +353,88 @@ public final class BFVoiceController {
             return true;
         }
 
+        // 2. Direct Primitive Object Addition ("Add a cube", "Add sphere", "Add cylinder"...)
+        if (norm.contains("add") || norm.contains("create") || norm.contains("new ")) {
+            if (norm.contains("cube") || norm.contains("box")) {
+                BFBlenderBridge.sendAddPrimitive("CUBE");
+                ack("Added Cube", speakAck);
+                return true;
+            }
+            if (norm.contains("icosphere") || norm.contains("ico sphere")) {
+                BFBlenderBridge.sendAddPrimitive("ICOSPHERE");
+                ack("Added Icosphere", speakAck);
+                return true;
+            }
+            if (norm.contains("sphere") || norm.contains("ball")) {
+                BFBlenderBridge.sendAddPrimitive("SPHERE");
+                ack("Added Sphere", speakAck);
+                return true;
+            }
+            if (norm.contains("cylinder")) {
+                BFBlenderBridge.sendAddPrimitive("CYLINDER");
+                ack("Added Cylinder", speakAck);
+                return true;
+            }
+            if (norm.contains("plane") || norm.contains("floor") || norm.contains("ground")) {
+                BFBlenderBridge.sendAddPrimitive("PLANE");
+                ack("Added Plane", speakAck);
+                return true;
+            }
+            if (norm.contains("cone")) {
+                BFBlenderBridge.sendAddPrimitive("CONE");
+                ack("Added Cone", speakAck);
+                return true;
+            }
+            if (norm.contains("torus") || norm.contains("donut")) {
+                BFBlenderBridge.sendAddPrimitive("TORUS");
+                ack("Added Torus", speakAck);
+                return true;
+            }
+            if (norm.contains("circle")) {
+                BFBlenderBridge.sendAddPrimitive("CIRCLE");
+                ack("Added Circle", speakAck);
+                return true;
+            }
+            if (norm.contains("monkey") || norm.contains("suzanne")) {
+                BFBlenderBridge.sendAddPrimitive("MONKEY");
+                ack("Added Monkey", speakAck);
+                return true;
+            }
+            if (norm.contains("light") || norm.contains("lamp")) {
+                BFBlenderBridge.sendAddPrimitive("LIGHT");
+                ack("Added Light", speakAck);
+                return true;
+            }
+            if (norm.contains("camera")) {
+                BFBlenderBridge.sendAddPrimitive("CAMERA");
+                ack("Added Camera", speakAck);
+                return true;
+            }
+            if (norm.equals("add") || norm.contains("add menu")) {
+                BFKeyInjector.executeShortcut("A", false, true, false);
+                ack("Add Menu", speakAck);
+                return true;
+            }
+        }
+
+        // 3. Reset Transforms ("Reset scale", "Reset rotation", "Reset location")
+        if (norm.contains("reset scale") || norm.contains("clear scale")) {
+            BFKeyInjector.executeShortcut("S", false, false, true);
+            ack("Reset Scale", speakAck);
+            return true;
+        }
+        if (norm.contains("reset rotation") || norm.contains("clear rotation")) {
+            BFKeyInjector.executeShortcut("R", false, false, true);
+            ack("Reset Rotation", speakAck);
+            return true;
+        }
+        if (norm.contains("reset location") || norm.contains("clear location") || norm.contains("reset position")) {
+            BFKeyInjector.executeShortcut("G", false, false, true);
+            ack("Reset Location", speakAck);
+            return true;
+        }
+
+        // 4. Exact Transforms (Scale / Rotate / Move / Grab / Extrude)
         if (startsOrContainsWord(norm, "scale") || startsOrContainsWord(norm, "resize")) {
             runTransform("S", "Scale", norm, speakAck);
             return true;
@@ -337,202 +452,234 @@ public final class BFVoiceController {
             return true;
         }
 
+        // 5. Undo / Redo / Save / Play
         if (norm.contains("redo")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_Z, true, true, false);
+            BFKeyInjector.executeShortcut("Z", true, true, false);
             ack("Redo", speakAck);
             return true;
         }
         if (norm.contains("undo")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_Z, true, false, false);
+            BFKeyInjector.executeShortcut("Z", true, false, false);
             ack("Undo", speakAck);
             return true;
         }
         if (norm.contains("save")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_S, true, false, false);
+            BFKeyInjector.executeShortcut("S", true, false, false);
             ack("Save", speakAck);
             return true;
         }
+        if (norm.equals("play") || norm.equals("pause") || norm.contains("play animation") || norm.contains("stop animation")) {
+            BFBlenderBridge.sendSimple("play_toggle");
+            ack("Play/Pause", speakAck);
+            return true;
+        }
 
+        // 6. Direct Shading Modes
+        if (norm.contains("wireframe")) {
+            BFBlenderBridge.sendShading("WIREFRAME");
+            ack("Wireframe", speakAck);
+            return true;
+        }
+        if (norm.contains("solid")) {
+            BFBlenderBridge.sendShading("SOLID");
+            ack("Solid Mode", speakAck);
+            return true;
+        }
+        if (norm.contains("material preview") || norm.contains("material mode")) {
+            BFBlenderBridge.sendShading("MATERIAL");
+            ack("Material Preview", speakAck);
+            return true;
+        }
+        if (norm.contains("rendered")) {
+            BFBlenderBridge.sendShading("RENDERED");
+            ack("Rendered Mode", speakAck);
+            return true;
+        }
+        if (norm.contains("x-ray") || norm.contains("xray") || norm.contains("x ray")) {
+            BFBlenderBridge.sendShading("XRAY");
+            ack("X-Ray", speakAck);
+            return true;
+        }
+        if (norm.contains("shading")) {
+            BFKeyInjector.executeShortcut("Z", false, false, false);
+            ack("Shading Pie", speakAck);
+            return true;
+        }
+
+        // 7. Modeling & Tool Shortcuts (Synced to Blender Toolbar!)
         if (norm.contains("loop cut") || norm.contains("loop")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_R, true, false, false);
+            BFKeyInjector.executeShortcut("R", true, false, false);
             ack("Loop Cut", speakAck);
             return true;
         }
         if (norm.contains("bevel")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_B, true, false, false);
+            BFKeyInjector.executeShortcut("B", true, false, false);
             ack("Bevel", speakAck);
             return true;
         }
         if (norm.contains("inset")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_I);
+            BFKeyInjector.executeShortcut("I", false, false, false);
             ack("Inset", speakAck);
             return true;
         }
         if (norm.contains("knife")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_K);
+            BFKeyInjector.executeShortcut("K", false, false, false);
             ack("Knife", speakAck);
             return true;
         }
+        if (norm.contains("select tool") || norm.contains("select box")) {
+            BFKeyInjector.executeShortcut("W", false, false, false);
+            ack("Select Tool", speakAck);
+            return true;
+        }
         if (norm.contains("fill")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_F);
+            BFKeyInjector.executeShortcut("F", false, false, false);
             ack("Fill Face", speakAck);
             return true;
         }
         if (norm.contains("merge")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_M);
+            BFKeyInjector.executeShortcut("M", false, false, false);
             ack("Merge", speakAck);
             return true;
         }
         if (norm.contains("separate")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_P);
+            BFKeyInjector.executeShortcut("P", false, false, false);
             ack("Separate", speakAck);
             return true;
         }
         if (norm.contains("duplicate") || norm.contains("copy")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_D, false, true, false);
+            BFKeyInjector.executeShortcut("D", false, true, false);
             ack("Duplicate", speakAck);
             return true;
         }
         if (norm.contains("delete") || norm.contains("remove")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_X);
+            BFKeyInjector.executeShortcut("X", false, false, false);
             ack("Delete", speakAck);
             return true;
         }
-        if (norm.contains("add menu") || norm.equals("add") || norm.startsWith("add ")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_A, false, true, false);
-            ack("Add Menu", speakAck);
-            return true;
-        }
         if (norm.contains("apply")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_A, true, false, false);
+            BFKeyInjector.executeShortcut("A", true, false, false);
             ack("Apply Menu", speakAck);
             return true;
         }
         if (norm.contains("join")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_J, true, false, false);
+            BFKeyInjector.executeShortcut("J", true, false, false);
             ack("Join", speakAck);
             return true;
         }
         if (norm.contains("unhide") || norm.contains("show all")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_H, false, false, true);
+            BFKeyInjector.executeShortcut("H", false, false, true);
             ack("Unhide", speakAck);
             return true;
         }
         if (norm.equals("hide") || norm.contains("hide selected")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_H);
+            BFKeyInjector.executeShortcut("H", false, false, false);
             ack("Hide", speakAck);
             return true;
         }
-        if (norm.contains("x-ray") || norm.contains("xray") || norm.contains("x ray")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_Z, false, false, true);
-            ack("X-Ray", speakAck);
-            return true;
-        }
-        if (norm.contains("shading") || norm.contains("wireframe") || norm.contains("solid")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_Z);
-            ack("Shading Pie", speakAck);
-            return true;
-        }
         if (norm.contains("snap")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_S, false, true, false);
+            BFKeyInjector.executeShortcut("S", false, true, false);
             ack("Snap Menu", speakAck);
             return true;
         }
 
+        // 8. Modes & Selection
         if (norm.contains("edit mode") || norm.contains("object mode") || norm.contains("toggle mode") || norm.equals("tab")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_TAB);
+            BFKeyInjector.executeShortcut("TAB", false, false, false);
             ack("Toggle Mode", speakAck);
             return true;
         }
         if (norm.contains("vertex")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_1);
+            BFKeyInjector.executeShortcut("1", false, false, false);
             ack("Vertex Mode", speakAck);
             return true;
         }
         if (norm.contains("edge")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_2);
+            BFKeyInjector.executeShortcut("2", false, false, false);
             ack("Edge Mode", speakAck);
             return true;
         }
         if (norm.contains("face")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_3);
+            BFKeyInjector.executeShortcut("3", false, false, false);
             ack("Face Mode", speakAck);
             return true;
         }
         if (norm.contains("deselect") || norm.contains("select none")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_A, false, false, true);
+            BFKeyInjector.executeShortcut("A", false, false, true);
             ack("Deselect All", speakAck);
             return true;
         }
         if (norm.contains("select all")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_A);
+            BFKeyInjector.executeShortcut("A", false, false, false);
             ack("Select All", speakAck);
             return true;
         }
         if (norm.contains("invert")) {
-            BFKeyInjector.sendChord(KeyEvent.KEYCODE_I, true, false, false);
+            BFKeyInjector.executeShortcut("I", true, false, false);
             ack("Invert Selection", speakAck);
             return true;
         }
 
+        // 9. Camera & Numpad Views (100% cursor-independent via Bridge!)
         if (norm.contains("top")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_NUMPAD_7);
+            BFKeyInjector.executeNumpad("7", false, KeyEvent.KEYCODE_NUMPAD_7);
             ack("Top View", speakAck);
             return true;
         }
         if (norm.contains("front")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_NUMPAD_1);
+            BFKeyInjector.executeNumpad("1", false, KeyEvent.KEYCODE_NUMPAD_1);
             ack("Front View", speakAck);
             return true;
         }
         if (norm.contains("right") || norm.contains("side")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_NUMPAD_3);
+            BFKeyInjector.executeNumpad("3", false, KeyEvent.KEYCODE_NUMPAD_3);
             ack("Right View", speakAck);
             return true;
         }
         if (norm.contains("camera")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_NUMPAD_0);
+            BFKeyInjector.executeNumpad("0", false, KeyEvent.KEYCODE_NUMPAD_0);
             ack("Camera View", speakAck);
             return true;
         }
         if (norm.contains("focus") || norm.contains("aim") || norm.contains("frame")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_NUMPAD_DOT);
+            BFKeyInjector.executeNumpad(".", false, KeyEvent.KEYCODE_NUMPAD_DOT);
             ack("Focus Selected", speakAck);
             return true;
         }
         if (norm.contains("isolate") || norm.contains("local view")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_NUMPAD_DIVIDE);
+            BFKeyInjector.executeNumpad("/", false, KeyEvent.KEYCODE_NUMPAD_DIVIDE);
             ack("Isolate", speakAck);
             return true;
         }
         if (norm.contains("ortho") || norm.contains("perspective")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_NUMPAD_5);
+            BFKeyInjector.executeNumpad("5", false, KeyEvent.KEYCODE_NUMPAD_5);
             ack("Toggle Ortho", speakAck);
             return true;
         }
         if (norm.contains("zoom in")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_NUMPAD_ADD);
+            BFKeyInjector.executeNumpad("+", false, KeyEvent.KEYCODE_NUMPAD_ADD);
             ack("Zoom In", speakAck);
             return true;
         }
         if (norm.contains("zoom out")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_NUMPAD_SUBTRACT);
+            BFKeyInjector.executeNumpad("-", false, KeyEvent.KEYCODE_NUMPAD_SUBTRACT);
             ack("Zoom Out", speakAck);
             return true;
         }
 
+        // 10. System / UI
         if (norm.contains("search")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_F3);
+            BFKeyInjector.executeShortcut("F3", false, false, false);
             ack("Search", speakAck);
             return true;
         }
         if (norm.contains("sidebar")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_N);
+            BFKeyInjector.executeShortcut("N", false, false, false);
             ack("Sidebar", speakAck);
             return true;
         }
         if (norm.contains("toolbar")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_T);
+            BFKeyInjector.executeShortcut("T", false, false, false);
             ack("Toolbar", speakAck);
             return true;
         }
@@ -552,26 +699,37 @@ public final class BFVoiceController {
 
     private void runTransform(String key, String label, String norm, boolean speakAck) {
         String axis = "";
-        if (norm.matches(".*\\b(x|ex|eggs)\\b.*")) axis = "X";
-        else if (norm.matches(".*\\b(y|why)\\b.*")) axis = "Y";
-        else if (norm.matches(".*\\b(z|zed|zee)\\b.*")) axis = "Z";
-
-        String num = "";
-        Matcher m = NUMBER_PAT.matcher(norm);
-        if (m.find()) {
-            num = m.group(1);
+        Matcher am = AXIS_PAT.matcher(norm);
+        if (am.find()) {
+            if (am.group(1) != null) axis = "X";
+            else if (am.group(2) != null) axis = "Y";
+            else if (am.group(3) != null) axis = "Z";
         }
 
-        String seq = key + axis + num;
-        boolean hasNum = !num.isEmpty();
-        BFKeyInjector.sendCommandSequence(seq, false, false, false, hasNum);
+        String numStr = "";
+        Matcher nm = NUMBER_PAT.matcher(norm);
+        if (nm.find()) {
+            numStr = nm.group(1);
+        }
 
-        String spokenAck = label + (axis.isEmpty() ? "" : " " + axis) + (num.isEmpty() ? "" : " " + num);
-        ack(spokenAck, speakAck);
+        if (!numStr.isEmpty()) {
+            try {
+                double val = Double.parseDouble(numStr);
+                BFKeyInjector.executeTransform(key, axis, val);
+                String ackMsg = label + (axis.isEmpty() ? "" : " " + axis) + " " + numStr;
+                ack(ackMsg, speakAck);
+                return;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+
+        // No number spoken (e.g. just "Scale", "Move", "Rotate") -> activate Blender toolbar tool cleanly!
+        BFKeyInjector.executeShortcut(key, false, false, false);
+        ack(label + " Tool", speakAck);
     }
 
     private void ack(String msg, boolean speakAck) {
-        notifyState(false, "✓ " + msg);
+        notifyState(continuousActive, "✓ " + msg);
         if (speakAck) {
             speak(msg);
         }
@@ -605,15 +763,16 @@ public final class BFVoiceController {
 
     private static String errorLabel(int code) {
         switch (code) {
-            case SpeechRecognizer.ERROR_NO_MATCH: return "Didn't catch that — tap MIC";
-            case SpeechRecognizer.ERROR_SPEECH_TIMEOUT: return "No speech heard";
-            case SpeechRecognizer.ERROR_AUDIO: return "Mic busy (recorder/call?)";
-            case SpeechRecognizer.ERROR_RECOGNIZER_BUSY: return "Mic busy — tap again";
+            case SpeechRecognizer.ERROR_NO_MATCH: return "No match";
+            case SpeechRecognizer.ERROR_SPEECH_TIMEOUT: return "No speech";
+            case SpeechRecognizer.ERROR_AUDIO: return "Mic busy (recorder/call)";
+            case SpeechRecognizer.ERROR_RECOGNIZER_BUSY: return "Mic busy — tap MIC";
             case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS: return "Allow Mic permission";
             case SpeechRecognizer.ERROR_NETWORK:
-            case SpeechRecognizer.ERROR_NETWORK_TIMEOUT: return "Need internet or offline voice";
+            case SpeechRecognizer.ERROR_NETWORK_TIMEOUT: return "Need internet/offline voice";
+            case 11: return "Voice service disconnected";
             case 12:
-            case 13: return "Enable English in Phone Voice Settings";
+            case 13: return "Enable English Voice in Settings";
             default: return "Mic error " + code;
         }
     }
