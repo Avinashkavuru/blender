@@ -124,6 +124,22 @@ public final class BFBlenderBridge {
         return null;
     }
 
+
+    public static boolean isTextUiActive() {
+        if (cacheDir == null) return false;
+        File f = new File(cacheDir, "bf_editor_mode.txt");
+        if (!f.isFile()) return false;
+        try (FileInputStream fis = new FileInputStream(f)) {
+            byte[] buf = new byte[(int) Math.min(f.length(), 32)];
+            int n = fis.read(buf);
+            if (n > 0) {
+                return "TEXT_UI".equals(new String(buf, 0, n, StandardCharsets.UTF_8).trim());
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     private static boolean enqueue(JSONObject obj) {
         if (cacheDir == null) {
             return false;
