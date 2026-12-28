@@ -110,14 +110,17 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
     private final BFVoiceController voiceController;
 
-    private final Runnable clearStatusTask = () -> {
-        if (statusTextView != null && !voiceController.isListening()) {
+    private final Runnable clearStatusTask = this::clearTransientStatus;
+
+    private void clearTransientStatus() {
+        boolean isListeningNow = voiceController != null && voiceController.isListening();
+        if (statusTextView != null && !isListeningNow) {
             statusTextView.setText("");
         }
-        if (topStatusPill != null && !voiceController.isListening()) {
+        if (topStatusPill != null && !isListeningNow) {
             topStatusPill.setVisibility(View.GONE);
         }
-    };
+    }
 
     public BFTouchOverlay(Activity activity, ViewGroup rootLayout, Runnable enforceFullscreen) {
         this.activity = activity;
