@@ -353,7 +353,7 @@ public final class BFVoiceController {
     private void executePotentiallyChainedCommand(String rawSpoken, boolean speakAck) {
         String norm = normalizeSpokenText(rawSpoken);
         // Case 1: explicit " and " / " then " separator
-        String[] parts = norm.split("\s+(?:and|then)\s+");
+        String[] parts = norm.split("\\s+(?:and|then)\\s+");
         if (parts.length == 2 && !parts[0].trim().isEmpty() && !parts[1].trim().isEmpty()) {
             tryExecuteUniversalCommand(parts[0].trim(), false);
             final String second = parts[1].trim();
