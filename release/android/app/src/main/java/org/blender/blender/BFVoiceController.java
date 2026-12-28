@@ -21,23 +21,27 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * V9 Reliable On-Demand Voice Command Engine for Blender Android.
- * Fixes the V8 "stuck on Listening..." bug by:
- *   1. Not forcing EXTRA_PREFER_OFFLINE=true (which hangs silently when offline pack is missing).
- *   2. Enabling EXTRA_PARTIAL_RESULTS=true so live spoken words appear immediately.
- *   3. Adding a 6.5s watchdog that commits partial speech or falls back to Android's native
- *      RecognizerIntent voice dialog if the background SpeechRecognizer service fails/hangs.
+ * V11 Reliable Inline Voice Command Engine for Blender Android.
+ * Exact fixes from video_2.mp4:
+ *   1. Fixed SpeechRecognizer Error 13 (ERROR_LANGUAGE_NOT_SUPPORTED):
+ *      No longer forces hardcoded "en-US"! Uses device default language first,
+ *      with automatic fallback retry to Locale.getDefault() / "en-IN" if Error 12/13 occurs.
+ *   2. Removed startActivityForResult() popup fallback:
+ *      BlenderActivity uses launchMode="singleInstance", which breaks startActivityForResult
+ *      and splits Google Voice into a separate background task! Everything now stays cleanly
+ *      inline inside Blender with zero task-switching or freezes.
+ *   3. Also supports TXT mode dictation when user is in a Blender search/text box!
  */
 public final class BFVoiceController {
     public static final int REQ_RECORD_AUDIO = 9401;
-    public static final int REQ_VOICE_DIALOG = 9402;
     private static final String TAG = "BFVoice";
-    private static final long READY_WATCHDOG_MS = 2500L;
-    private static final long LISTEN_WATCHDOG_MS = 7000L;
+    private static final long LISTEN_WATCHDOG_MS = 7500L;
 
     public interface Listener {
         void onVoiceStateChanged(boolean listening, String statusText);
         void onToggleKeyboardRequested(boolean open);
+        boolean isTextDictationMode();
+        void onDictatedText(String text);
     }
 
     private final Activity activity;
@@ -48,30 +52,13 @@ public final class BFVoiceController {
     private boolean ttsReady = false;
     private boolean speakEnabled = true;
     private boolean listening = false;
-    private boolean readyReceived = false;
     private boolean pendingStartAfterPermission = false;
+    private int langAttempt = 0; // 0 = system default (no EXTRA_LANGUAGE), 1 = Locale.getDefault(), 2 = en-IN
     private String lastPartialText = "";
 
     private static final Pattern NUMBER_PAT = Pattern.compile("(-?\\d+(?:\\.\\d+)?)");
 
-    private final Runnable readyWatchdog = () -> {
-        if (listening && !readyReceived) {
-            Log.w(TAG, "Inline SpeechRecognizer never became ready — launching system voice dialog fallback");
-            cancelInlineOnly();
-            launchSystemVoiceDialog();
-        }
-    };
-
-    private final Runnable listenWatchdog = () -> {
-        if (!listening) return;
-        String captured = lastPartialText != null ? lastPartialText.trim() : "";
-        cancelInlineOnly();
-        if (!captured.isEmpty()) {
-            handleSpokenCommand(captured);
-        } else {
-            notifyState(false, "Voice timeout — tap MIC again");
-        }
-    };
+    private final Runnable listenWatchdog = this::onWatchdogTimeout;
 
     public BFVoiceController(Activity activity, Listener listener) {
         this.activity = activity;
@@ -79,11 +66,25 @@ public final class BFVoiceController {
         initTts();
     }
 
+    private void onWatchdogTimeout() {
+        if (!listening) return;
+        String captured = lastPartialText != null ? lastPartialText.trim() : "";
+        cancelInlineOnly();
+        if (!captured.isEmpty()) {
+            handleSpokenResult(captured);
+        } else {
+            notifyState(false, "Voice timeout — tap MIC");
+        }
+    }
+
     private void initTts() {
         try {
             tts = new TextToSpeech(activity.getApplicationContext(), status -> {
                 if (status == TextToSpeech.SUCCESS && tts != null) {
-                    tts.setLanguage(Locale.US);
+                    int res = tts.setLanguage(Locale.getDefault());
+                    if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        tts.setLanguage(Locale.US);
+                    }
                     tts.setSpeechRate(1.15f);
                     ttsReady = true;
                 }
@@ -116,7 +117,7 @@ public final class BFVoiceController {
             String captured = lastPartialText != null ? lastPartialText.trim() : "";
             stopListening();
             if (!captured.isEmpty()) {
-                handleSpokenCommand(captured);
+                handleSpokenResult(captured);
             }
             return;
         }
@@ -127,6 +128,7 @@ public final class BFVoiceController {
             notifyState(false, "Allow Mic permission...");
             return;
         }
+        langAttempt = 0;
         startListeningInternal();
     }
 
@@ -134,6 +136,7 @@ public final class BFVoiceController {
         if (requestCode == REQ_RECORD_AUDIO && pendingStartAfterPermission) {
             pendingStartAfterPermission = false;
             if (granted) {
+                langAttempt = 0;
                 startListeningInternal();
             } else {
                 notifyState(false, "Mic permission denied");
@@ -142,30 +145,17 @@ public final class BFVoiceController {
     }
 
     public boolean onActivityResult(int requestCode, int resultCode, Intent data) {
-        if (requestCode != REQ_VOICE_DIALOG) {
-            return false;
-        }
-        listening = false;
-        if (resultCode == Activity.RESULT_OK && data != null) {
-            ArrayList<String> matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
-            if (matches != null && !matches.isEmpty()) {
-                handleSpokenCommand(matches.get(0));
-                return true;
-            }
-        }
-        notifyState(false, "Voice cancelled");
-        return true;
+        // Kept for binary/source compatibility with BlenderActivity.java; inline recognizer needs no activity result.
+        return false;
     }
 
     private void startListeningInternal() {
-        readyReceived = false;
         lastPartialText = "";
-        handler.removeCallbacks(readyWatchdog);
         handler.removeCallbacks(listenWatchdog);
 
         try {
             if (!SpeechRecognizer.isRecognitionAvailable(activity)) {
-                launchSystemVoiceDialog();
+                notifyState(false, "Enable Google Speech in Settings");
                 return;
             }
             if (recognizer != null) {
@@ -175,14 +165,10 @@ public final class BFVoiceController {
             recognizer = SpeechRecognizer.createSpeechRecognizer(activity);
             recognizer.setRecognitionListener(new RecognitionListener() {
                 @Override public void onReadyForSpeech(Bundle params) {
-                    readyReceived = true;
-                    handler.removeCallbacks(readyWatchdog);
                     listening = true;
-                    notifyState(true, "Speak command...");
+                    notifyState(true, "Speak now...");
                 }
                 @Override public void onBeginningOfSpeech() {
-                    readyReceived = true;
-                    handler.removeCallbacks(readyWatchdog);
                     notifyState(true, "Hearing...");
                 }
                 @Override public void onRmsChanged(float rmsdB) {}
@@ -192,22 +178,19 @@ public final class BFVoiceController {
                 }
                 @Override public void onError(int error) {
                     String partial = lastPartialText != null ? lastPartialText.trim() : "";
-                    boolean wasReady = readyReceived;
                     cancelInlineOnly();
                     if (!partial.isEmpty()) {
-                        handleSpokenCommand(partial);
+                        handleSpokenResult(partial);
                         return;
                     }
-                    // If the inline service itself errored before hearing anything, fall back to Android voice popup
-                    if (!wasReady || error == SpeechRecognizer.ERROR_CLIENT ||
-                        error == SpeechRecognizer.ERROR_SERVER ||
-                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
-                        error == SpeechRecognizer.ERROR_AUDIO) {
-                        Log.w(TAG, "Inline speech error " + error + " -> trying system dialog");
-                        launchSystemVoiceDialog();
+                    // Auto-retry with alternate language tag on Error 12 (LANG_UNAVAILABLE) or 13 (LANG_NOT_SUPPORTED)
+                    if ((error == 12 || error == 13) && langAttempt < 2) {
+                        langAttempt++;
+                        Log.w(TAG, "Speech error " + error + " -> retrying inline with attempt " + langAttempt);
+                        handler.postDelayed(BFVoiceController.this::startListeningInternal, 150);
                         return;
                     }
-                    notifyState(false, "Voice: " + errorLabel(error));
+                    notifyState(false, errorLabel(error));
                 }
                 @Override public void onResults(Bundle results) {
                     cancelInlineOnly();
@@ -215,9 +198,9 @@ public final class BFVoiceController {
                         ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         : null;
                     if (matches != null && !matches.isEmpty()) {
-                        handleSpokenCommand(matches.get(0));
+                        handleSpokenResult(matches.get(0));
                     } else if (!lastPartialText.isEmpty()) {
-                        handleSpokenCommand(lastPartialText);
+                        handleSpokenResult(lastPartialText);
                     } else {
                         notifyState(false, "No speech heard");
                     }
@@ -239,43 +222,31 @@ public final class BFVoiceController {
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, activity.getPackageName());
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US");
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L);
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L);
-            // NOTE: Do NOT force EXTRA_PREFER_OFFLINE=true — Android uses offline automatically when available
-            // and seamlessly falls back instead of hanging silently!
+
+            // Attempt 0: omit EXTRA_LANGUAGE completely so Android uses device's active installed voice model!
+            if (langAttempt == 1) {
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
+            } else if (langAttempt == 2) {
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN");
+            }
 
             listening = true;
             notifyState(true, "Listening...");
             recognizer.startListening(intent);
-            handler.postDelayed(readyWatchdog, READY_WATCHDOG_MS);
             handler.postDelayed(listenWatchdog, LISTEN_WATCHDOG_MS);
         } catch (Throwable t) {
-            Log.e(TAG, "Inline speech start failed -> fallback dialog", t);
+            Log.e(TAG, "Inline speech start failed", t);
             cancelInlineOnly();
-            launchSystemVoiceDialog();
-        }
-    }
-
-    private void launchSystemVoiceDialog() {
-        try {
-            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US");
-            intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "Say Blender command (e.g. Scale X 1.5, Loop Cut, Top View)");
-            activity.startActivityForResult(intent, REQ_VOICE_DIALOG);
-        } catch (Throwable t) {
-            Log.e(TAG, "System voice dialog unavailable", t);
-            notifyState(false, "Install/enable Google Speech Services");
+            notifyState(false, "Mic error — check Voice Input");
         }
     }
 
     private void cancelInlineOnly() {
         listening = false;
-        readyReceived = false;
-        handler.removeCallbacks(readyWatchdog);
         handler.removeCallbacks(listenWatchdog);
         if (recognizer != null) {
             try { recognizer.cancel(); } catch (Throwable ignored) {}
@@ -315,10 +286,22 @@ public final class BFVoiceController {
         }
     }
 
-    /**
-     * Shared local natural-command parser used by BOTH Voice MIC and CMD handwriting word-guard!
-     * Returns true if a Blender command matched and fired.
-     */
+    private void handleSpokenResult(String rawSpoken) {
+        if (rawSpoken == null || rawSpoken.trim().isEmpty()) {
+            notifyState(false, "No speech heard");
+            return;
+        }
+        // If user is currently in TXT mode (Search / Rename), dictate text directly!
+        if (listener != null && listener.isTextDictationMode()) {
+            listener.onDictatedText(rawSpoken.trim());
+            notifyState(false, "✓ " + rawSpoken.trim());
+            return;
+        }
+        if (!tryExecuteNaturalCommand(rawSpoken, true)) {
+            notifyState(false, "Unknown: " + rawSpoken);
+        }
+    }
+
     public boolean tryExecuteNaturalCommand(String rawSpoken, boolean speakAck) {
         if (rawSpoken == null || rawSpoken.trim().isEmpty()) {
             return false;
@@ -326,7 +309,6 @@ public final class BFVoiceController {
         String norm = normalizeSpokenText(rawSpoken);
         Log.i(TAG, "Command parse: '" + rawSpoken + "' -> '" + norm + "'");
 
-        // 1. Keyboard open/close
         if (norm.contains("open keyboard") || norm.contains("show keyboard")) {
             if (listener != null) listener.onToggleKeyboardRequested(true);
             ack("Keyboard opened", speakAck);
@@ -338,7 +320,6 @@ public final class BFVoiceController {
             return true;
         }
 
-        // 2. Transforms with optional axis & numeric value (Scale / Rotate / Move / Grab / Extrude)
         if (startsOrContainsWord(norm, "scale") || startsOrContainsWord(norm, "resize")) {
             runTransform("S", "Scale", norm, speakAck);
             return true;
@@ -356,7 +337,6 @@ public final class BFVoiceController {
             return true;
         }
 
-        // 3. Undo / Redo / Save
         if (norm.contains("redo")) {
             BFKeyInjector.sendChord(KeyEvent.KEYCODE_Z, true, true, false);
             ack("Redo", speakAck);
@@ -373,7 +353,6 @@ public final class BFVoiceController {
             return true;
         }
 
-        // 4. Modeling & Editing Shortcuts
         if (norm.contains("loop cut") || norm.contains("loop")) {
             BFKeyInjector.sendChord(KeyEvent.KEYCODE_R, true, false, false);
             ack("Loop Cut", speakAck);
@@ -460,7 +439,6 @@ public final class BFVoiceController {
             return true;
         }
 
-        // 5. Modes & Selection
         if (norm.contains("edit mode") || norm.contains("object mode") || norm.contains("toggle mode") || norm.equals("tab")) {
             BFKeyInjector.sendKey(KeyEvent.KEYCODE_TAB);
             ack("Toggle Mode", speakAck);
@@ -497,7 +475,6 @@ public final class BFVoiceController {
             return true;
         }
 
-        // 6. Camera & Numpad Views
         if (norm.contains("top")) {
             BFKeyInjector.sendKey(KeyEvent.KEYCODE_NUMPAD_7);
             ack("Top View", speakAck);
@@ -544,7 +521,6 @@ public final class BFVoiceController {
             return true;
         }
 
-        // 7. System / UI / Confirm / Cancel
         if (norm.contains("search")) {
             BFKeyInjector.sendKey(KeyEvent.KEYCODE_F3);
             ack("Search", speakAck);
@@ -572,12 +548,6 @@ public final class BFVoiceController {
         }
 
         return false;
-    }
-
-    private void handleSpokenCommand(String rawSpoken) {
-        if (!tryExecuteNaturalCommand(rawSpoken, true)) {
-            notifyState(false, "Unknown: " + rawSpoken);
-        }
     }
 
     private void runTransform(String key, String label, String norm, boolean speakAck) {
@@ -635,13 +605,16 @@ public final class BFVoiceController {
 
     private static String errorLabel(int code) {
         switch (code) {
-            case SpeechRecognizer.ERROR_NO_MATCH: return "No match";
-            case SpeechRecognizer.ERROR_SPEECH_TIMEOUT: return "Timeout";
-            case SpeechRecognizer.ERROR_AUDIO: return "Audio error";
-            case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS: return "No mic permission";
+            case SpeechRecognizer.ERROR_NO_MATCH: return "Didn't catch that — tap MIC";
+            case SpeechRecognizer.ERROR_SPEECH_TIMEOUT: return "No speech heard";
+            case SpeechRecognizer.ERROR_AUDIO: return "Mic busy (recorder/call?)";
+            case SpeechRecognizer.ERROR_RECOGNIZER_BUSY: return "Mic busy — tap again";
+            case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS: return "Allow Mic permission";
             case SpeechRecognizer.ERROR_NETWORK:
-            case SpeechRecognizer.ERROR_NETWORK_TIMEOUT: return "Network error";
-            default: return "Error " + code;
+            case SpeechRecognizer.ERROR_NETWORK_TIMEOUT: return "Need internet or offline voice";
+            case 12:
+            case 13: return "Enable English in Phone Voice Settings";
+            default: return "Mic error " + code;
         }
     }
 }
