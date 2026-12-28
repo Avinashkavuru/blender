@@ -15,28 +15,29 @@ import android.speech.tts.TextToSpeech;
 import android.util.Log;
 
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * V13 Universal Voice Engine — ZERO fake subset!
- *   1. Spoken shortcuts ("Shift A", "Control R", "Control Tab", "Alt Z", "F3", "Numpad 7")
- *      -> directly dispatched to Blender's REAL active Keymaps!
- *   2. Exact numeric transforms ("Scale X 5", "Rotate Y 45", "Grab Z -2", "Extrude 0.5")
- *      -> exact Blender Python execution with tool sync & Undo!
- *   3. ANY OTHER spoken Blender command ("Spin", "Subdivide", "Shade Smooth", "Add Cube",
- *      "Bridge Edge Loops", "Origin to Geometry", "Smart UV Project", "Zoom In", etc.)
- *      -> sent directly to bf_native_bridge.py's dynamic ~2,000+ REAL Blender operator index!
- *   4. Continuous listening until STOP + auto-recovery from Error 11/5/8 + live bridge feedback!
+ * V16 Universal Continuous Voice Engine:
+ *   - Phonetic speech correction ("crab"->"grab", "level"->"bevel", "exclude"->"extrude", etc.)
+ *   - Unlimited multi-step sentence chaining (splits on "and"/"then" AND implicit verb boundaries
+ *     while keeping "select cube and light" intact!).
+ *   - Structured success/error feedback for the big bright floating HUD pill (Green ✓ vs Yellow ✕).
  */
 public final class BFVoiceController {
     public static final int REQ_RECORD_AUDIO = 9401;
+    public static final int STATUS_INFO = 0;
+    public static final int STATUS_OK = 1;
+    public static final int STATUS_ERR = 2;
+
     private static final String TAG = "BFVoice";
     private static final long LISTEN_WATCHDOG_MS = 10000L;
 
     public interface Listener {
-        void onVoiceStateChanged(boolean active, String statusText);
+        void onVoiceStateChanged(boolean active, String statusText, int statusKind);
         void onToggleKeyboardRequested(boolean open);
         boolean isTextDictationMode();
         void onDictatedText(String text);
@@ -59,8 +60,6 @@ public final class BFVoiceController {
         Pattern.compile("\\b(?:(x|ex|eggs)|(y|why)|(z|zed|zee))(?=[\\s\\d.+-]|$)");
     private static final Pattern NUMBER_PAT =
         Pattern.compile("(-?\\d+(?:\\.\\d+)?)");
-
-    // Matches spoken keyboard shortcuts: "shift a", "control r", "ctrl shift z", "alt z", "control tab", "f3", "numpad 7"
     private static final Pattern SPOKEN_CHORD_PAT =
         Pattern.compile("^((?:(?:control|ctrl|shift|alt)\\s+)+)([a-z0-9]|tab|space|enter|escape|delete|home|f(?:1[0-2]|[1-9]))$");
     private static final Pattern SPOKEN_NUMPAD_PAT =
@@ -95,17 +94,26 @@ public final class BFVoiceController {
 
     private void pollBridgeStatus() {
         String st = BFBlenderBridge.consumeStatus();
-        if (st != null && !st.isEmpty()) {
-            notifyState(continuousActive, st);
-            if (st.startsWith("✓ ")) {
-                speak(st.substring(2));
-            }
+        if (st == null || st.isEmpty()) return;
+        if (st.startsWith("OK|")) {
+            String msg = st.substring(3).trim();
+            notifyState(continuousActive, msg, STATUS_OK);
+            speak(msg);
+        } else if (st.startsWith("ERR|")) {
+            String msg = st.substring(4).trim();
+            notifyState(continuousActive, msg, STATUS_ERR);
+        } else if (st.startsWith("✓ ")) {
+            String msg = st.substring(2).trim();
+            notifyState(continuousActive, msg, STATUS_OK);
+            speak(msg);
+        } else {
+            notifyState(continuousActive, st, STATUS_INFO);
         }
     }
 
     private void scheduleStatusPoll() {
         handler.removeCallbacks(pollBridgeStatusTask);
-        handler.postDelayed(pollBridgeStatusTask, 140);
+        handler.postDelayed(pollBridgeStatusTask, 150);
     }
 
     public boolean isSpeakEnabled() {
@@ -116,9 +124,9 @@ public final class BFVoiceController {
         speakEnabled = !speakEnabled;
         if (speakEnabled) {
             speak("Voice feedback on");
-            notifyState(continuousActive, "TTS On");
+            notifyState(continuousActive, "TTS On", STATUS_OK);
         } else {
-            notifyState(continuousActive, "TTS Off");
+            notifyState(continuousActive, "TTS Off", STATUS_INFO);
         }
     }
 
@@ -139,12 +147,12 @@ public final class BFVoiceController {
             activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingStartAfterPermission = true;
             activity.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
-            notifyState(false, "Allow Mic permission...");
+            notifyState(false, "Allow Mic permission...", STATUS_INFO);
             return;
         }
         continuousActive = true;
         consecutiveHardErrors = 0;
-        notifyState(true, "MIC ON — Speak...");
+        notifyState(true, "MIC ON — Speak...", STATUS_INFO);
         scheduleRestart(120);
     }
 
@@ -154,10 +162,10 @@ public final class BFVoiceController {
             if (granted) {
                 continuousActive = true;
                 consecutiveHardErrors = 0;
-                notifyState(true, "MIC ON — Speak...");
+                notifyState(true, "MIC ON — Speak...", STATUS_INFO);
                 scheduleRestart(120);
             } else {
-                notifyState(false, "Mic permission denied");
+                notifyState(false, "Mic permission denied", STATUS_ERR);
             }
         }
     }
@@ -202,7 +210,7 @@ public final class BFVoiceController {
         try {
             if (!SpeechRecognizer.isRecognitionAvailable(activity)) {
                 continuousActive = false;
-                notifyState(false, "Enable Google Speech in Settings");
+                notifyState(false, "Enable Google Speech in Settings", STATUS_ERR);
                 return;
             }
             recognizer = SpeechRecognizer.createSpeechRecognizer(activity);
@@ -211,11 +219,11 @@ public final class BFVoiceController {
                     if (!continuousActive) return;
                     sessionListening = true;
                     consecutiveHardErrors = 0;
-                    notifyState(true, "Listening...");
+                    notifyState(true, "Listening...", STATUS_INFO);
                 }
                 @Override public void onBeginningOfSpeech() {
                     if (!continuousActive) return;
-                    notifyState(true, "Hearing...");
+                    notifyState(true, "Hearing...", STATUS_INFO);
                 }
                 @Override public void onRmsChanged(float rmsdB) {}
                 @Override public void onBufferReceived(byte[] buffer) {}
@@ -241,13 +249,13 @@ public final class BFVoiceController {
                          error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
                          error == SpeechRecognizer.ERROR_SERVER)) {
                         Log.w(TAG, "Recovering from SpeechRecognizer error " + error + " (try " + consecutiveHardErrors + ")");
-                        notifyState(true, "Reconnecting mic...");
+                        notifyState(true, "Reconnecting mic...", STATUS_INFO);
                         scheduleRestart(550);
                         return;
                     }
 
                     continuousActive = false;
-                    notifyState(false, errorLabel(error));
+                    notifyState(false, errorLabel(error), STATUS_ERR);
                 }
                 @Override public void onResults(Bundle results) {
                     teardownRecognizer();
@@ -271,7 +279,7 @@ public final class BFVoiceController {
                         String text = partial.get(0);
                         if (text != null && !text.trim().isEmpty()) {
                             lastPartialText = text.trim();
-                            notifyState(true, "Heard: " + lastPartialText);
+                            notifyState(true, "Heard: " + lastPartialText, STATUS_INFO);
                         }
                     }
                 }
@@ -293,7 +301,7 @@ public final class BFVoiceController {
             Log.e(TAG, "Speech start failed", t);
             teardownRecognizer();
             continuousActive = false;
-            notifyState(false, "Mic error — tap MIC");
+            notifyState(false, "Mic error — tap MIC", STATUS_ERR);
         }
     }
 
@@ -301,7 +309,7 @@ public final class BFVoiceController {
         continuousActive = false;
         handler.removeCallbacks(restartSessionTask);
         teardownRecognizer();
-        notifyState(false, "MIC stopped");
+        notifyState(false, "MIC stopped", STATUS_INFO);
     }
 
     public void destroy() {
@@ -325,9 +333,9 @@ public final class BFVoiceController {
         }
     }
 
-    private void notifyState(boolean active, String text) {
+    private void notifyState(boolean active, String text, int kind) {
         if (listener != null) {
-            listener.onVoiceStateChanged(active, text);
+            listener.onVoiceStateChanged(active, text, kind);
         }
     }
 
@@ -340,53 +348,62 @@ public final class BFVoiceController {
         }
         if (listener != null && listener.isTextDictationMode()) {
             listener.onDictatedText(rawSpoken.trim());
-            notifyState(continuousActive, "✓ " + rawSpoken.trim());
+            notifyState(continuousActive, rawSpoken.trim(), STATUS_OK);
             return;
         }
-        executePotentiallyChainedCommand(rawSpoken, true);
+        executeChainedSteps(rawSpoken, true);
     }
 
     /**
-     * Supports natural multi-step voice commands like:
-     *   "Duplicate and rotate Y 90", "Duplicate scale X 5", "Shift D and move Z 2".
+     * Splits natural multi-step sentences cleanly while keeping object lists like
+     * "select cube and light" together!
      */
-    private void executePotentiallyChainedCommand(String rawSpoken, boolean speakAck) {
+    private List<String> splitMultiStepCommands(String norm) {
+        List<String> steps = new ArrayList<>();
+        // First split on " then " or " and <verb>"
+        String[] rawParts = norm.split("\\s+then\\s+|\\s+and\\s+(?=(?:add|create|make|build|scale|rotate|move|grab|extrude|duplicate|delete|select|go|open|switch|put|snap|apply|remove|fill|grid|bridge|join|connect|color|reset|edit|object|shade|subdivide|mirror|copy|shift|control|ctrl|alt)\\b)");
+        for (String p : rawParts) {
+            String trimmed = p.trim();
+            if (trimmed.isEmpty()) continue;
+            // Handle implicit "duplicate <transform>" / "shift d <transform>"
+            if (trimmed.startsWith("duplicate ") && trimmed.length() > 10) {
+                String rest = trimmed.substring("duplicate ".length()).trim();
+                if (rest.startsWith("scale") || rest.startsWith("rotate") || rest.startsWith("move") || rest.startsWith("grab")) {
+                    steps.add("duplicate");
+                    steps.add(rest);
+                    continue;
+                }
+            }
+            if (trimmed.startsWith("shift d ") && trimmed.length() > 8) {
+                String rest = trimmed.substring("shift d ".length()).trim();
+                if (rest.startsWith("scale") || rest.startsWith("rotate") || rest.startsWith("move") || rest.startsWith("grab")) {
+                    steps.add("duplicate");
+                    steps.add(rest);
+                    continue;
+                }
+            }
+            steps.add(trimmed);
+        }
+        if (steps.isEmpty() && !norm.trim().isEmpty()) {
+            steps.add(norm.trim());
+        }
+        return steps;
+    }
+
+    private void executeChainedSteps(String rawSpoken, boolean speakAck) {
         String norm = normalizeSpokenText(rawSpoken);
-        // Case 1: explicit " and " / " then " separator
-        String[] parts = norm.split("\\s+(?:and|then)\\s+");
-        if (parts.length == 2 && !parts[0].trim().isEmpty() && !parts[1].trim().isEmpty()) {
-            tryExecuteUniversalCommand(parts[0].trim(), false);
-            final String second = parts[1].trim();
-            handler.postDelayed(() -> tryExecuteUniversalCommand(second, speakAck), 260);
-            return;
-        }
-        // Case 2: implicit "duplicate <transform>" or "shift d <transform>"
-        if (norm.startsWith("duplicate ") && norm.length() > 10) {
-            final String rest = norm.substring("duplicate ".length()).trim();
-            if (rest.startsWith("scale") || rest.startsWith("rotate") || rest.startsWith("move") || rest.startsWith("grab")) {
-                tryExecuteUniversalCommand("duplicate", false);
-                handler.postDelayed(() -> tryExecuteUniversalCommand(rest, speakAck), 260);
-                return;
+        List<String> steps = splitMultiStepCommands(norm);
+        for (int i = 0; i < steps.size(); i++) {
+            final String stepCmd = steps.get(i);
+            final boolean isLast = (i == steps.size() - 1);
+            if (i == 0) {
+                tryExecuteUniversalCommand(stepCmd, isLast && speakAck);
+            } else {
+                handler.postDelayed(() -> tryExecuteUniversalCommand(stepCmd, isLast && speakAck), i * 280L);
             }
         }
-        if (norm.startsWith("shift d ") && norm.length() > 8) {
-            final String rest = norm.substring("shift d ".length()).trim();
-            if (rest.startsWith("scale") || rest.startsWith("rotate") || rest.startsWith("move") || rest.startsWith("grab")) {
-                tryExecuteUniversalCommand("duplicate", false);
-                handler.postDelayed(() -> tryExecuteUniversalCommand(rest, speakAck), 260);
-                return;
-            }
-        }
-        tryExecuteUniversalCommand(rawSpoken, speakAck);
     }
 
-    /**
-     * Universal Command Executor shared by Voice & Handwriting:
-     *   1. Keyboard toggle
-     *   2. Spoken Keymap Chords ("Shift A", "Control R", "Control Tab", "Alt Z", "Numpad 7")
-     *   3. Exact Numeric Transforms ("Scale X 5", "Rotate Y 45", "Grab Z -2", "Extrude 0.5")
-     *   4. Dynamic Real Blender Operator Search across ALL ~2,000+ bpy.ops operators!
-     */
     public boolean tryExecuteUniversalCommand(String rawSpoken, boolean speakAck) {
         if (rawSpoken == null || rawSpoken.trim().isEmpty()) {
             return false;
@@ -441,25 +458,31 @@ public final class BFVoiceController {
             return true;
         }
 
-        // 4. Exact Numeric Transforms (Scale / Rotate / Move / Grab / Extrude)
-        if (startsOrContainsWord(norm, "scale") || startsOrContainsWord(norm, "resize")) {
-            runTransform("S", "Scale", norm, speakAck);
-            return true;
-        }
-        if (startsOrContainsWord(norm, "rotate") || startsOrContainsWord(norm, "turn")) {
-            runTransform("R", "Rotate", norm, speakAck);
-            return true;
-        }
-        if (startsOrContainsWord(norm, "move") || startsOrContainsWord(norm, "grab")) {
-            runTransform("G", "Move", norm, speakAck);
-            return true;
-        }
-        if (startsOrContainsWord(norm, "extrude")) {
-            runTransform("E", "Extrude", norm, speakAck);
-            return true;
+        // 4. Exact Numeric Transforms (skip if user said "apply scale" / "reset scale" / "move to collection" / "move to corner" / "move under")
+        boolean isSpecialTransformPhrase =
+            norm.contains("apply") || norm.contains("reset") || norm.contains("clear") ||
+            norm.contains("collection") || norm.contains("corner") || norm.contains("under") ||
+            norm.contains("on top") || norm.contains("center");
+        if (!isSpecialTransformPhrase) {
+            if (startsOrContainsWord(norm, "scale") || startsOrContainsWord(norm, "resize")) {
+                runTransform("S", "Scale", norm, speakAck);
+                return true;
+            }
+            if (startsOrContainsWord(norm, "rotate") || startsOrContainsWord(norm, "turn")) {
+                runTransform("R", "Rotate", norm, speakAck);
+                return true;
+            }
+            if (startsOrContainsWord(norm, "move") || startsOrContainsWord(norm, "grab")) {
+                runTransform("G", "Move", norm, speakAck);
+                return true;
+            }
+            if (startsOrContainsWord(norm, "extrude")) {
+                runTransform("E", "Extrude", norm, speakAck);
+                return true;
+            }
         }
 
-        // 5. Direct single-word key commands ("tab", "escape", "cancel", "confirm", "enter", "f3", "f2")
+        // 5. Direct single-word key commands
         if (norm.equals("tab")) {
             BFKeyInjector.executeShortcut("TAB", false, false, false);
             ack("Tab", speakAck);
@@ -481,16 +504,16 @@ public final class BFVoiceController {
             return true;
         }
 
-        // 6. Universal REAL Blender ~2,000+ Operator Index in bf_native_bridge.py!
+        // 6. Universal 5-Layer Blender RNA + bmesh Engine in bf_native_bridge.py!
         if (BFBlenderBridge.isReady()) {
             BFBlenderBridge.clearStatus();
             BFBlenderBridge.sendNaturalCommand(norm);
-            notifyState(continuousActive, "→ " + rawSpoken);
+            notifyState(continuousActive, "→ " + rawSpoken, STATUS_INFO);
             scheduleStatusPoll();
             return true;
         }
 
-        notifyState(continuousActive, "Bridge loading: " + rawSpoken);
+        notifyState(continuousActive, "Bridge loading: " + rawSpoken, STATUS_ERR);
         return false;
     }
 
@@ -512,6 +535,11 @@ public final class BFVoiceController {
         if (!numStr.isEmpty()) {
             try {
                 double val = Double.parseDouble(numStr);
+                if ("S".equals(key) && Math.abs(val) < 1e-4) {
+                    notifyState(continuousActive, "Blocked Scale 0", STATUS_ERR);
+                    return;
+                }
+                BFBlenderBridge.clearStatus();
                 BFKeyInjector.executeTransform(key, axis, val);
                 String ackMsg = label + (axis.isEmpty() ? "" : " " + axis) + " " + numStr;
                 ack(ackMsg, speakAck);
@@ -525,7 +553,7 @@ public final class BFVoiceController {
     }
 
     private void ack(String msg, boolean speakAck) {
-        notifyState(continuousActive, "✓ " + msg);
+        notifyState(continuousActive, msg, STATUS_OK);
         if (speakAck) {
             speak(msg);
         }
@@ -535,8 +563,34 @@ public final class BFVoiceController {
         return text.equals(word) || text.startsWith(word + " ") || text.contains(" " + word + " ") || text.endsWith(" " + word);
     }
 
+    /**
+     * Phonetic speech cleaner + number word converter tailored for Blender 3D vocabulary!
+     */
     private static String normalizeSpokenText(String s) {
         String t = s.toLowerCase(Locale.US).trim();
+        // Phonetic Blender fixes (handles fast speech & Indian-English accent cleanly!)
+        t = t.replaceAll("\\bcrab\\b", "grab")
+             .replaceAll("\\blevel\\b", "bevel")
+             .replaceAll("\\bbabble\\b", "bevel")
+             .replaceAll("\\bexclude\\b", "extrude")
+             .replaceAll("\\bextro\\b", "extrude")
+             .replaceAll("\\binsect\\b", "inset")
+             .replaceAll("\\bshift hey\\b", "shift a")
+             .replaceAll("\\bshift day\\b", "shift d")
+             .replaceAll("\\bcontrol are\\b", "control r")
+             .replaceAll("\\bcontrol be\\b", "control b")
+             .replaceAll("\\badd cute\\b", "add cube")
+             .replaceAll("\\badd tube\\b", "add cube")
+             .replaceAll("\\bloop card\\b", "loop cut")
+             .replaceAll("\\bloop cart\\b", "loop cut")
+             .replaceAll("\\bsub divide\\b", "subdivide")
+             .replaceAll("\\bselect phase\\b", "select face")
+             .replaceAll("\\bphase mode\\b", "face mode")
+             .replaceAll("\\bshade menu\\b", "shading")
+             .replaceAll("\\bmodifier tab\\b", "go to modifiers")
+             .replaceAll("\\bmaterial tab\\b", "go to materials")
+             .replaceAll("\\bdegrees?\\b", "");
+
         t = t.replace("minus ", "-").replace("negative ", "-");
         t = t.replace(" point ", ".").replace(" dot ", ".");
         t = t.replaceAll("\\bzero\\b", "0")
@@ -554,6 +608,7 @@ public final class BFVoiceController {
              .replaceAll("\\bdouble\\b", "2");
         t = t.replaceAll("(\\d)\\s*\\.\\s*(\\d)", "$1.$2");
         t = t.replaceAll("-\\s+(\\d)", "-$1");
+        t = t.replaceAll("\\s+", " ").trim();
         return t;
     }
 
@@ -561,14 +616,14 @@ public final class BFVoiceController {
         switch (code) {
             case SpeechRecognizer.ERROR_NO_MATCH: return "No match";
             case SpeechRecognizer.ERROR_SPEECH_TIMEOUT: return "No speech";
-            case SpeechRecognizer.ERROR_AUDIO: return "Mic busy (recorder/call)";
-            case SpeechRecognizer.ERROR_RECOGNIZER_BUSY: return "Mic busy — tap MIC";
-            case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS: return "Allow Mic permission";
+            case SpeechRecognizer.ERROR_AUDIO: return "Mic busy";
+            case SpeechRecognizer.ERROR_RECOGNIZER_BUSY: return "Mic busy";
+            case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS: return "Allow Mic";
             case SpeechRecognizer.ERROR_NETWORK:
-            case SpeechRecognizer.ERROR_NETWORK_TIMEOUT: return "Need internet/offline voice";
-            case 11: return "Voice service disconnected";
+            case SpeechRecognizer.ERROR_NETWORK_TIMEOUT: return "Need net/offline voice";
+            case 11: return "Voice reconnecting";
             case 12:
-            case 13: return "Enable English Voice in Settings";
+            case 13: return "Enable English Voice";
             default: return "Mic error " + code;
         }
     }
