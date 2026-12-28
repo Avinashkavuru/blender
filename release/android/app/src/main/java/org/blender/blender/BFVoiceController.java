@@ -343,7 +343,41 @@ public final class BFVoiceController {
             notifyState(continuousActive, "✓ " + rawSpoken.trim());
             return;
         }
-        tryExecuteUniversalCommand(rawSpoken, true);
+        executePotentiallyChainedCommand(rawSpoken, true);
+    }
+
+    /**
+     * Supports natural multi-step voice commands like:
+     *   "Duplicate and rotate Y 90", "Duplicate scale X 5", "Shift D and move Z 2".
+     */
+    private void executePotentiallyChainedCommand(String rawSpoken, boolean speakAck) {
+        String norm = normalizeSpokenText(rawSpoken);
+        // Case 1: explicit " and " / " then " separator
+        String[] parts = norm.split("\s+(?:and|then)\s+");
+        if (parts.length == 2 && !parts[0].trim().isEmpty() && !parts[1].trim().isEmpty()) {
+            tryExecuteUniversalCommand(parts[0].trim(), false);
+            final String second = parts[1].trim();
+            handler.postDelayed(() -> tryExecuteUniversalCommand(second, speakAck), 260);
+            return;
+        }
+        // Case 2: implicit "duplicate <transform>" or "shift d <transform>"
+        if (norm.startsWith("duplicate ") && norm.length() > 10) {
+            final String rest = norm.substring("duplicate ".length()).trim();
+            if (rest.startsWith("scale") || rest.startsWith("rotate") || rest.startsWith("move") || rest.startsWith("grab")) {
+                tryExecuteUniversalCommand("duplicate", false);
+                handler.postDelayed(() -> tryExecuteUniversalCommand(rest, speakAck), 260);
+                return;
+            }
+        }
+        if (norm.startsWith("shift d ") && norm.length() > 8) {
+            final String rest = norm.substring("shift d ".length()).trim();
+            if (rest.startsWith("scale") || rest.startsWith("rotate") || rest.startsWith("move") || rest.startsWith("grab")) {
+                tryExecuteUniversalCommand("duplicate", false);
+                handler.postDelayed(() -> tryExecuteUniversalCommand(rest, speakAck), 260);
+                return;
+            }
+        }
+        tryExecuteUniversalCommand(rawSpoken, speakAck);
     }
 
     /**
