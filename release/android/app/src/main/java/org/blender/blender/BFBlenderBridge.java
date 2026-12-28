@@ -6,12 +6,12 @@ import android.util.Log;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Sends instant, zero-drift JSON commands directly to Blender's built-in
- * 5.3/scripts/startup/bf_native_bridge.py via $TMPDIR/bf_cmd_queue.jsonl.
+ * V13 Atomic JSONL Bridge <-> Blender's real universal bf_native_bridge.py.
  */
 public final class BFBlenderBridge {
     private static final String TAG = "BFBridge";
@@ -60,12 +60,14 @@ public final class BFBlenderBridge {
         }
     }
 
-    public static boolean sendNumpad(String code, boolean ctrl) {
+    public static boolean sendNumpad(String code, boolean ctrl, boolean shift, boolean alt) {
         try {
             JSONObject obj = new JSONObject();
             obj.put("type", "numpad");
             obj.put("code", code);
             obj.put("ctrl", ctrl);
+            obj.put("shift", shift);
+            obj.put("alt", alt);
             return enqueue(obj);
         } catch (Throwable t) {
             Log.e(TAG, "sendNumpad failed", t);
@@ -73,26 +75,14 @@ public final class BFBlenderBridge {
         }
     }
 
-    public static boolean sendAddPrimitive(String primitive) {
+    public static boolean sendNaturalCommand(String query) {
         try {
             JSONObject obj = new JSONObject();
-            obj.put("type", "add");
-            obj.put("primitive", primitive);
+            obj.put("type", "natural");
+            obj.put("query", query);
             return enqueue(obj);
         } catch (Throwable t) {
-            Log.e(TAG, "sendAddPrimitive failed", t);
-            return false;
-        }
-    }
-
-    public static boolean sendShading(String mode) {
-        try {
-            JSONObject obj = new JSONObject();
-            obj.put("type", "shading");
-            obj.put("mode", mode);
-            return enqueue(obj);
-        } catch (Throwable t) {
-            Log.e(TAG, "sendShading failed", t);
+            Log.e(TAG, "sendNaturalCommand failed", t);
             return false;
         }
     }
@@ -106,6 +96,32 @@ public final class BFBlenderBridge {
             Log.e(TAG, "sendSimple failed", t);
             return false;
         }
+    }
+
+    public static void clearStatus() {
+        if (cacheDir == null) return;
+        File f = new File(cacheDir, "bf_cmd_status.txt");
+        if (f.exists()) {
+            try { f.delete(); } catch (Throwable ignored) {}
+        }
+    }
+
+    public static String consumeStatus() {
+        if (cacheDir == null) return null;
+        File f = new File(cacheDir, "bf_cmd_status.txt");
+        if (!f.isFile()) return null;
+        synchronized (LOCK) {
+            try (FileInputStream fis = new FileInputStream(f)) {
+                byte[] buf = new byte[(int) Math.min(f.length(), 256)];
+                int n = fis.read(buf);
+                f.delete();
+                if (n > 0) {
+                    return new String(buf, 0, n, StandardCharsets.UTF_8).trim();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
     }
 
     private static boolean enqueue(JSONObject obj) {
