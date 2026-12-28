@@ -40,18 +40,16 @@ import org.libsdl.app.SDLActivity;
 import java.util.List;
 
 /**
- * V11 Gboard-Style Native Handwriting & Voice Overlay for Blender Android (SDL3):
- *   1. Single compact draggable KEYS button at TOP-LEFT corner (exact old add-on spot,
- *      NO Aim button, NO duplicate outside MIC!).
- *   2. Gboard-Style Spacious 3-Row Layout:
- *      - Drag-resize handle (━━━) at top (or bottom when docked to top).
- *      - TOP BAR: [CMD/TXT]  [Live Candidate Chips / Status]  [⬆/⬇ Timeline Dock] [MIC] [▼]
- *      - MIDDLE:  [Left CTRL/SHIFT/ALT/TAB/ESC] + [HUGE CLEAR-BORDERED WRITING CANVAS (zero dead zones!)]
- *      - BOTTOM BAR (exact Gboard layout!): [123 Numpad] [SPACE (wide)] [⌫ Bksp/Long-Clear] [↵ Enter]
- *   3. Dock Top/Bottom Toggle (⬆/⬇): Moves entire keyboard to TOP so Timeline at bottom is 100% visible!
- *   4. Continuous Gboard Word Flow in TXT mode: passes preContext (currentWordBuffer) to ML Kit so
- *      writing "Res" -> "olu" -> "tion" joins seamlessly into "Resolution", and SPACE starts next word!
- *   5. Context-aware S vs 5 disambiguation + frame-safe SZ5/RX9 modal timing!
+ * V12 Bridge-Powered Gboard-Style Overlay for Blender 5.3 Android:
+ *   - Keeps the loved V11 Gboard layout + draggable top-left KEYS button + bordered canvas!
+ *   - Routes ALL shortcuts, multi-letter transforms (SX9, SZ5, RZ45), and Numpad keys
+ *     through BFBlenderBridge -> bf_native_bridge.py (100% cursor-independent, exact math,
+ *     full Blender toolbar tool sync, zero stuck modal!).
+ *   - Smart multi-candidate OCR: scans top 5 ML Kit candidates + fixes SXS->SX5 / 5x5->SX5!
+ *   - Tapping an Alt candidate chip in CMD mode after a wrong transform (e.g. SX1 -> SX9)
+ *     automatically undoes the wrong transform first and applies the tapped chip!
+ *   - SPACE in CMD mode only sends pending ink (never accidentally plays Timeline animation!).
+ *   - Continuous MIC listening stays ON until user taps STOP!
  */
 public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActivity.BFTextInputHook {
     private static final String TAG = "BFTouchOverlay";
@@ -60,7 +58,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private static final String KEY_KEYS_X = "keys_btn_x";
     private static final String KEY_KEYS_Y = "keys_btn_y";
 
-    private static final long CMD_RECOGNIZE_DELAY_MS = 920L;
+    private static final long CMD_RECOGNIZE_DELAY_MS = 1150L;
     private static final long TXT_RECOGNIZE_DELAY_MS = 1050L;
 
     private final Activity activity;
@@ -71,10 +69,8 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private final int screenW;
     private final int screenH;
 
-    // Single sleek top-left KEYS button (visible when keyboard is closed)
     private TextView floatingKeysBtn;
 
-    // Main keyboard container
     private LinearLayout padContainer;
     private TextView modeToggleBtn;
     private LinearLayout candidateStrip;
@@ -82,17 +78,14 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private TextView dockToggleBtn;
     private TextView padMicBtn;
 
-    // Left modifier column
     private TextView modCtrlBtn;
     private TextView modShiftBtn;
     private TextView modAltBtn;
 
-    // Center content (Ink Canvas vs Numpad)
     private FrameLayout contentHost;
     private BFInkCanvasView inkCanvas;
     private LinearLayout numpadPane;
 
-    // Bottom Gboard control bar
     private TextView numToggleBtn;
     private TextView spaceBarBtn;
     private TextView bkspBtn;
@@ -102,15 +95,14 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private boolean dockedAtTop = false;
     private boolean autoOpenedForTextInput = false;
     private boolean showingNumpad = false;
-    private boolean textInputMode = false; // false = CMD shortcuts, true = TXT typing
+    private boolean textInputMode = false;
     private boolean modCtrl = false;
     private boolean modShift = false;
     private boolean modAlt = false;
 
-    // Gboard continuous word tracking (TXT mode) + modal transform tracking (CMD mode)
     private String currentWordBuffer = "";
     private int lastCommittedChunkLen = 0;
-    private long lastTransformStartMs = 0L;
+    private long lastTransformAppliedMs = 0L;
 
     private DigitalInkRecognitionModel mlModel;
     private DigitalInkRecognizer mlRecognizer;
@@ -129,6 +121,8 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         this.density = dm.density;
         this.screenW = Math.max(dm.widthPixels, dm.heightPixels);
         this.screenH = Math.min(dm.widthPixels, dm.heightPixels);
+
+        BFBlenderBridge.init(activity);
         this.voiceController = new BFVoiceController(activity, this);
 
         buildTopLeftKeysButton(rootLayout);
@@ -175,14 +169,9 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         return tv;
     }
 
-    /**
-     * Single compact draggable KEYS button at top-left corner (exact spot of old add-on).
-     * NO Aim button, NO duplicate outside MIC!
-     */
     private void buildTopLeftKeysButton(ViewGroup rootLayout) {
         floatingKeysBtn = makeBtn("KEYS", "#EB2563EB", "#FFFFFF", 12, null);
 
-        // Default: Top-left of View3D header (just below Blender icon, left of Object Mode)
         int defaultX = dp(38);
         int defaultY = dp(28);
         int savedX = prefs.getInt(KEY_KEYS_X, defaultX);
@@ -253,7 +242,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         padContainer.setVisibility(View.GONE);
         padContainer.setClickable(true);
 
-        // --- 1. DRAG-RESIZE HANDLE (Drag up/down to resize keyboard height) ---
+        // --- 1. DRAG-RESIZE HANDLE ---
         FrameLayout dragStrip = new FrameLayout(activity);
         LinearLayout.LayoutParams dragLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(14));
@@ -295,7 +284,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             }
         });
 
-        // --- 2. GBOARD-STYLE TOP BAR: [CMD/TXT]  [Candidates / Brief Status]  [⬆/⬇] [MIC] [▼] ---
+        // --- 2. GBOARD-STYLE TOP BAR ---
         LinearLayout topBar = new LinearLayout(activity);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -305,7 +294,6 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
         modeToggleBtn = makeBtn("CMD", "#2E523A", "#C8F7D6", 12, v -> setTextInputMode(!textInputMode, true));
 
-        // Center area holds Gboard-style candidate chips + transient status pill (ZERO vertical space wasted!)
         LinearLayout centerSlot = new LinearLayout(activity);
         centerSlot.setOrientation(LinearLayout.HORIZONTAL);
         centerSlot.setGravity(Gravity.CENTER_VERTICAL);
@@ -346,7 +334,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         addFixed(topBar, hideBtn, dp(38), dp(30), 0);
         padContainer.addView(topBar, topBarLp);
 
-        // --- 3. MIDDLE BODY: SLIM LEFT MODIFIERS + HUGE BORDERED WRITING CANVAS (or NUMPAD) ---
+        // --- 3. MIDDLE BODY: LEFT MODIFIERS + BORDERED WRITING CANVAS / NUMPAD ---
         LinearLayout body = new LinearLayout(activity);
         body.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
@@ -372,13 +360,12 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             refreshModifiers();
         });
         TextView tabKeyBtn = makeBtn("TAB", "#26364A", "#90CAF9", 11, v -> {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_TAB);
+            BFKeyInjector.executeShortcut("TAB", false, false, false);
             flashStatus("✓ Tab");
         });
         TextView escKeyBtn = makeBtn("ESC", "#5F2424", "#FECACA", 11, v -> {
             cancelPendingRecognize();
             inkCanvas.clearInk();
-            lastTransformStartMs = 0L;
             BFKeyInjector.sendKey(KeyEvent.KEYCODE_ESCAPE);
             flashStatus("✓ ESC");
         });
@@ -404,7 +391,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
         padContainer.addView(body, bodyLp);
 
-        // --- 4. GBOARD-STYLE BOTTOM ROW: [123 Numpad]  [   SPACE   ]  [⌫]  [↵] ---
+        // --- 4. GBOARD-STYLE BOTTOM ROW ---
         LinearLayout bottomBar = new LinearLayout(activity);
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         bottomBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -412,12 +399,10 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
 
         numToggleBtn = makeBtn("123", "#253042", "#E2E8F0", 13, v -> showTab(!showingNumpad));
-
-        spaceBarBtn = makeBtn("SPACE", "#222938", "#CBD5E1", 12, v -> handleSpacePressed());
+        spaceBarBtn = makeBtn("SEND / SPACE", "#222938", "#CBD5E1", 12, v -> handleSpacePressed());
 
         bkspBtn = makeBtn("⌫", "#2B3240", "#FFFFFF", 15, v -> {
             if (inkCanvas.hasStrokes()) {
-                // If user has un-committed ink on canvas, ⌫ clears ink cleanly
                 cancelPendingRecognize();
                 inkCanvas.clearInk();
                 flashStatus("Cleared ink");
@@ -450,7 +435,6 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
         padContainer.addView(bottomBar, botLp);
 
-        // Attach to root with 56dp left margin so Blender's left Toolbar is NEVER overlapped
         RelativeLayout.LayoutParams padLp = new RelativeLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, savedPadH);
         padLp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
@@ -486,7 +470,13 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             {"1 Front", "2 Down",  "3 Side",  "- Out",   "3 Fac",   "A All"},
             {"0 Cam",   ". Aim",   "G Move",  "R Rot",   "S Scale", "E Ext"},
         };
-        final int[][] codes = {
+        final String[][] actions = {
+            {"N:7", "N:8", "N:9", "N:/", "K:F3", "K:X"},
+            {"N:4", "N:5", "N:6", "N:+", "K:1",  "K:2"},
+            {"N:1", "N:2", "N:3", "N:-", "K:3",  "K:A"},
+            {"N:0", "N:.", "K:G", "K:R", "K:S",  "K:E"},
+        };
+        final int[][] fallbacks = {
             {KeyEvent.KEYCODE_NUMPAD_7, KeyEvent.KEYCODE_NUMPAD_8, KeyEvent.KEYCODE_NUMPAD_9,
              KeyEvent.KEYCODE_NUMPAD_DIVIDE, KeyEvent.KEYCODE_F3, KeyEvent.KEYCODE_X},
             {KeyEvent.KEYCODE_NUMPAD_4, KeyEvent.KEYCODE_NUMPAD_5, KeyEvent.KEYCODE_NUMPAD_6,
@@ -506,11 +496,16 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
             for (int c = 0; c < labels[r].length; c++) {
                 final String lbl = labels[r][c];
-                final int kc = codes[r][c];
+                final String act = actions[r][c];
+                final int fb = fallbacks[r][c];
                 String bg = (c < 3) ? "#1F2633" : (c == 3 ? "#293345" : "#253A34");
                 if ("DEL".equals(lbl)) bg = "#5C2626";
                 TextView btn = makeBtn(lbl, bg, "#FFFFFF", 12, v -> {
-                    BFKeyInjector.sendChord(kc, modCtrl, modShift, modAlt);
+                    if (act.startsWith("N:")) {
+                        BFKeyInjector.executeNumpad(act.substring(2), modCtrl, fb);
+                    } else {
+                        BFKeyInjector.executeShortcut(act.substring(2), modCtrl, modShift, modAlt);
+                    }
                     flashStatus("✓ " + lbl);
                     clearModifiers();
                 });
@@ -523,9 +518,6 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         }
     }
 
-    /**
-     * Moves entire keyboard to TOP (exposing bottom Timeline!) or back to BOTTOM.
-     */
     private void toggleDockPosition() {
         dockedAtTop = !dockedAtTop;
         RelativeLayout.LayoutParams lp = (RelativeLayout.LayoutParams) padContainer.getLayoutParams();
@@ -551,7 +543,6 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
     private void handleSpacePressed() {
         if (inkCanvas.hasStrokes() && pendingInk != null) {
-            // Immediately recognize & commit current strokes, then insert space if in TXT mode
             final boolean appendSpace = textInputMode;
             cancelPendingRecognize();
             recognizeNow(pendingInk, appendSpace, false);
@@ -562,8 +553,8 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             currentWordBuffer = "";
             lastCommittedChunkLen = 0;
         } else {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_SPACE);
-            flashStatus("✓ Space");
+            // In CMD mode, do NOT send KEYCODE_SPACE (that accidentally starts Timeline animation!)
+            flashStatus("Write shortcut first");
         }
     }
 
@@ -575,12 +566,10 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         }
         currentWordBuffer = "";
         lastCommittedChunkLen = 0;
-        lastTransformStartMs = 0L;
         BFKeyInjector.sendKey(KeyEvent.KEYCODE_ENTER);
         flashStatus("✓ Enter");
     }
 
-    // --- SDL3 Automatic Text-Field Hook (Preferences Search / F3 / Rename) ---
     @Override
     public boolean onShowTextInput() {
         handler.post(() -> {
@@ -700,13 +689,12 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                         lastCommittedChunkLen = 0;
                     }, 90);
                 }
-                if (sendEnterAfter) {
+                if (sendEnterAfter && textInputMode) {
                     handler.postDelayed(() -> {
                         BFKeyInjector.sendKey(KeyEvent.KEYCODE_ENTER);
                         currentWordBuffer = "";
                         lastCommittedChunkLen = 0;
-                        lastTransformStartMs = 0L;
-                    }, 180);
+                    }, 150);
                 }
             })
             .addOnFailureListener(e -> {
@@ -716,17 +704,42 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     }
 
     /**
-     * Context-aware S vs 5 disambiguation:
-     *   - When NO transform is active: prefer 'S' (Scale) if top is '5' and #2 is 'S'/'s'.
-     *   - When a transform WAS just started (within 8s, e.g. user wrote S, then Z, now writing 5): keep '5'!
+     * Smart multi-candidate selector for CMD mode:
+     *   1. Checks top 5 candidates for a clean exact transform (e.g. SX5, SX9, RZ45, GZ-2).
+     *   2. Automatically fixes SXS -> SX5, 5x5 -> SX5, SXD -> SX0 via sanitizeCmdCandidate().
+     *   3. Resolves single-letter '5' -> 'S' (Scale) when candidate #2 is 'S'/'s'.
      */
     private String pickBestCandidate(List<RecognitionCandidate> cands) {
         String top = cands.get(0).getText().trim();
-        boolean inTransformWindow = (System.currentTimeMillis() - lastTransformStartMs) < 8000L;
-        if (!textInputMode && !inTransformWindow && "5".equals(top) && cands.size() > 1) {
+        if (textInputMode) {
+            return top;
+        }
+
+        // Single-char S vs 5 fix
+        if ("5".equals(top) && cands.size() > 1) {
             String second = cands.get(1).getText().trim();
             if ("S".equalsIgnoreCase(second)) {
                 return "S";
+            }
+        }
+
+        // Multi-character CMD input: prefer first candidate that parses as a valid exact transform!
+        if (top.length() >= 2) {
+            int limit = Math.min(5, cands.size());
+            // Pass 1: exact un-mutated transform match among top 5
+            for (int i = 0; i < limit; i++) {
+                String t = cands.get(i).getText().trim().replaceAll("\\s+", "").toUpperCase();
+                if (BFKeyInjector.parseExactTransform(t) != null && t.equals(BFKeyInjector.sanitizeCmdCandidate(t))) {
+                    return t;
+                }
+            }
+            // Pass 2: sanitized transform match (e.g. SXS -> SX5, 5x5 -> SX5)
+            for (int i = 0; i < limit; i++) {
+                String raw = cands.get(i).getText().trim();
+                BFKeyInjector.ParsedTransform pt = BFKeyInjector.parseExactTransform(raw);
+                if (pt != null) {
+                    return pt.displayLabel;
+                }
             }
         }
         return top;
@@ -736,10 +749,11 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         candidateStrip.removeAllViews();
         int limit = Math.min(3, cands.size());
         for (int i = 0; i < limit; i++) {
-            final String candText = cands.get(i).getText().trim();
-            if (candText.isEmpty()) continue;
-            TextView chip = makeBtn(candText, i == 0 ? "#254E8A" : "#1E2534", "#FFFFFF", 11, v -> {
-                dispatchRecognized(candText, true);
+            final String rawText = cands.get(i).getText().trim();
+            if (rawText.isEmpty()) continue;
+            final String display = textInputMode ? rawText : BFKeyInjector.sanitizeCmdCandidate(rawText);
+            TextView chip = makeBtn(display, i == 0 ? "#254E8A" : "#1E2534", "#FFFFFF", 11, v -> {
+                dispatchRecognized(display, true);
             });
             LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(26));
@@ -753,62 +767,77 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         String clean = text.trim();
 
         if (textInputMode) {
-            // Strip accidental leading space when continuing the same word (Res + olu + tion -> Resolution)
-            String chunk = clean;
             if (fromAltChip && lastCommittedChunkLen > 0) {
-                BFKeyInjector.replaceLastText(lastCommittedChunkLen, chunk);
+                BFKeyInjector.replaceLastText(lastCommittedChunkLen, clean);
                 if (currentWordBuffer.length() >= lastCommittedChunkLen) {
-                    currentWordBuffer = currentWordBuffer.substring(0, currentWordBuffer.length() - lastCommittedChunkLen) + chunk;
+                    currentWordBuffer = currentWordBuffer.substring(0, currentWordBuffer.length() - lastCommittedChunkLen) + clean;
                 } else {
-                    currentWordBuffer = chunk;
+                    currentWordBuffer = clean;
                 }
             } else {
-                BFKeyInjector.sendText(chunk);
-                currentWordBuffer = currentWordBuffer + chunk;
+                BFKeyInjector.sendText(clean);
+                currentWordBuffer = currentWordBuffer + clean;
             }
-            lastCommittedChunkLen = chunk.length();
+            lastCommittedChunkLen = clean.length();
             return;
         }
 
         // CMD mode:
-        if (BFKeyInjector.isValidShortcutSequence(clean)) {
-            boolean shouldAutoEnter = clean.length() >= 2 && !modCtrl && !modShift && !modAlt;
-            String sent = BFKeyInjector.sendCommandSequence(clean, modCtrl, modShift, modAlt, shouldAutoEnter);
+        // 1. Exact Multi-Letter Transform (e.g. SX9, SZ5, SY-1.5, RZ45, GZ2) -> Blender Python Bridge!
+        BFKeyInjector.ParsedTransform pt = BFKeyInjector.parseExactTransform(clean);
+        if (pt != null && !modCtrl && !modShift && !modAlt) {
+            boolean undoPrevFirst = fromAltChip && (System.currentTimeMillis() - lastTransformAppliedMs) < 10000L;
+            if (undoPrevFirst) {
+                BFBlenderBridge.sendSimple("undo");
+                handler.postDelayed(() -> {
+                    BFKeyInjector.executeTransform(pt.op, pt.axis, pt.value);
+                    lastTransformAppliedMs = System.currentTimeMillis();
+                    flashStatus("✓ " + pt.displayLabel);
+                }, 90);
+            } else {
+                BFKeyInjector.executeTransform(pt.op, pt.axis, pt.value);
+                lastTransformAppliedMs = System.currentTimeMillis();
+                flashStatus("✓ " + pt.displayLabel);
+            }
+            return;
+        }
+
+        // 2. Single-Letter Blender Shortcut (G, R, S, W, N, T, X, Z, Ctrl+R, Shift+A, etc.) -> Tool-Synced Bridge!
+        String norm = BFKeyInjector.sanitizeCmdCandidate(clean);
+        if (BFKeyInjector.isSingleKey(norm)) {
+            String sent = BFKeyInjector.executeShortcut(norm, modCtrl, modShift, modAlt);
             if (!sent.isEmpty()) {
-                if (BFKeyInjector.isTransformStartWithoutNumber(clean) && !modCtrl && !modShift && !modAlt) {
-                    lastTransformStartMs = System.currentTimeMillis();
-                } else if (shouldAutoEnter) {
-                    lastTransformStartMs = 0L;
-                }
                 flashStatus("✓ " + sent);
                 clearModifiers();
             }
             return;
         }
 
+        // 3. Natural command word written in CMD mode (e.g. "Add cube", "Undo", "Wireframe")
         if (voiceController.tryExecuteNaturalCommand(clean, false)) {
             clearModifiers();
             return;
         }
 
-        flashStatus("Switch TXT for: " + clean);
+        flashStatus("Tap TXT for: " + clean);
     }
 
     private void setTextInputMode(boolean txtMode, boolean showToast) {
         textInputMode = txtMode;
         currentWordBuffer = "";
         lastCommittedChunkLen = 0;
+        inkCanvas.setTxtModeVisual(txtMode);
         if (textInputMode) {
             modeToggleBtn.setText("TXT");
-            modeToggleBtn.setBackground(roundedBg("#6E4B1F", 7, "#FFCA28"));
-            inkCanvas.setHintText("Handwrite words here (Res -> olu -> tion) • SPACE for next word");
+            modeToggleBtn.setBackground(roundedBg("#92400E", 7, "#FCD34D"));
+            inkCanvas.setHintText("TXT Mode — write words (Res -> olu -> tion) • SPACE for next word");
             spaceBarBtn.setText("SPACE");
             if (showToast) flashStatus("TXT Mode");
         } else {
             modeToggleBtn.setText("CMD");
             modeToggleBtn.setBackground(roundedBg("#2E523A", 7, "#66BB6A"));
-            inkCanvas.setHintText("Handwrite shortcuts here (G, S, R, SX1.5, SZ5, Ctrl+R)");
-            spaceBarBtn.setText("SPACE / SEND");
+            inkCanvas.setHintText("CMD Mode — G, R, S, N, T, SX9, SZ5, RZ45, Ctrl+R");
+            spaceBarBtn.setText("SEND");
             if (showToast) flashStatus("CMD Mode");
         }
     }
@@ -844,6 +873,10 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             cancelPendingRecognize();
             inkCanvas.clearInk();
             candidateStrip.removeAllViews();
+            // Prevent getting accidentally trapped in TXT mode when re-opening keyboard!
+            if (textInputMode && !autoOpenedForTextInput) {
+                setTextInputMode(false, false);
+            }
         }
         if (enforceFullscreen != null) {
             handler.postDelayed(enforceFullscreen, 120);
@@ -863,7 +896,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 }
             }
             if (!voiceController.isListening() && msg != null && !msg.isEmpty()) {
-                handler.postDelayed(clearStatusTask, 2400);
+                handler.postDelayed(clearStatusTask, 2600);
             }
         });
     }
@@ -881,16 +914,15 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         parent.addView(child, lp);
     }
 
-    // --- BFVoiceController.Listener ---
     @Override
-    public void onVoiceStateChanged(boolean listening, String statusText) {
+    public void onVoiceStateChanged(boolean active, String statusText) {
         handler.post(() -> {
             if (padMicBtn != null) {
-                padMicBtn.setText(listening ? "STOP" : "MIC");
+                padMicBtn.setText(active ? "STOP" : "MIC");
                 padMicBtn.setBackground(roundedBg(
-                    listening ? "#DC2626" : "#233042",
+                    active ? "#DC2626" : "#233042",
                     7,
-                    listening ? "#FCA5A5" : "#475569"));
+                    active ? "#FCA5A5" : "#475569"));
             }
             flashStatus(statusText);
         });
