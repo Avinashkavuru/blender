@@ -1404,16 +1404,18 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     public static BFTextInputHook bfTextInputHook = null;
 
     public static void bfCommitText(String text) {
+        /* [BF_CLEAN_TEXT_V13] Pure UTF-8 SDL text input (never double-fires scancodes!) */
         if (text == null || text.isEmpty() || mBrokenLibraries) {
             return;
         }
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (c > 0 && c < 128) {
-                SDLInputConnection.nativeGenerateScancodeForUnichar(c);
-            }
+        SDLInputConnection.nativeCommitText(text, 0);
+    }
+
+    public static void bfSendBackspace() {
+        if (mBrokenLibraries) {
+            return;
         }
-        SDLInputConnection.nativeCommitText(text, 1);
+        SDLInputConnection.nativeGenerateScancodeForUnichar('');
     }
 
     static class ShowTextInputTask implements Runnable {
