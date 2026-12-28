@@ -40,26 +40,26 @@ import org.libsdl.app.SDLActivity;
 import java.util.List;
 
 /**
- * V12 Bridge-Powered Gboard-Style Overlay for Blender 5.3 Android:
- *   - Keeps the loved V11 Gboard layout + draggable top-left KEYS button + bordered canvas!
- *   - Routes ALL shortcuts, multi-letter transforms (SX9, SZ5, RZ45), and Numpad keys
- *     through BFBlenderBridge -> bf_native_bridge.py (100% cursor-independent, exact math,
- *     full Blender toolbar tool sync, zero stuck modal!).
- *   - Smart multi-candidate OCR: scans top 5 ML Kit candidates + fixes SXS->SX5 / 5x5->SX5!
- *   - Tapping an Alt candidate chip in CMD mode after a wrong transform (e.g. SX1 -> SX9)
- *     automatically undoes the wrong transform first and applies the tapped chip!
- *   - SPACE in CMD mode only sends pending ink (never accidentally plays Timeline animation!).
- *   - Continuous MIC listening stays ON until user taps STOP!
+ * V13 Universal Real-Blender Keyboard & Voice Overlay:
+ *   1. ZERO clipped letters on ALL buttons: setIncludeFontPadding(false) + zero vertical padding
+ *      + Android uniform auto-sizing so CTRL/SHIFT/ALT/TAB/ESC & Numpad (7 Top, 8 Up...) are
+ *      razor-sharp, centered, and low-vision friendly at EVERY keyboard height!
+ *   2. Generation-locked ink recognition: async ML Kit never erases live strokes mid-draw!
+ *   3. Clean Search/Text typing (Preferences, File Browser, Outliner, F3, Rename):
+ *      - Pure UTF-8 nativeCommitText (no duplicate characters!).
+ *      - Tapping chip #0 never re-types the already committed word; tapping alt chips replaces cleanly!
+ *      - 1550ms TXT pause + 1250ms CMD pause so long words & multi-letter transforms finish cleanly!
+ *   4. Universal Real Blender Keymaps + ~2,000+ Operator Engine shared by BOTH Keyboard & Voice!
  */
 public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActivity.BFTextInputHook {
     private static final String TAG = "BFTouchOverlay";
-    private static final String PREFS_NAME = "bf_touch_overlay_prefs_v11";
+    private static final String PREFS_NAME = "bf_touch_overlay_prefs_v13";
     private static final String KEY_PAD_HEIGHT_PX = "pad_height_px";
     private static final String KEY_KEYS_X = "keys_btn_x";
     private static final String KEY_KEYS_Y = "keys_btn_y";
 
-    private static final long CMD_RECOGNIZE_DELAY_MS = 1150L;
-    private static final long TXT_RECOGNIZE_DELAY_MS = 1050L;
+    private static final long CMD_RECOGNIZE_DELAY_MS = 1250L;
+    private static final long TXT_RECOGNIZE_DELAY_MS = 1550L;
 
     private final Activity activity;
     private final Runnable enforceFullscreen;
@@ -101,6 +101,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private boolean modAlt = false;
 
     private String currentWordBuffer = "";
+    private String lastCommittedChunk = "";
     private int lastCommittedChunkLen = 0;
     private long lastTransformAppliedMs = 0L;
 
@@ -108,10 +109,12 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private DigitalInkRecognizer mlRecognizer;
     private boolean mlReady = false;
     private Ink pendingInk;
+    private int pendingInkGen = -1;
     private Runnable recognizeTask;
 
     private final BFVoiceController voiceController;
     private final Runnable clearStatusTask = this::clearTransientStatus;
+    private final Runnable pollBridgeFeedbackTask = this::pollBridgeFeedback;
 
     public BFTouchOverlay(Activity activity, ViewGroup rootLayout, Runnable enforceFullscreen) {
         this.activity = activity;
@@ -139,6 +142,18 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         }
     }
 
+    private void pollBridgeFeedback() {
+        String st = BFBlenderBridge.consumeStatus();
+        if (st != null && !st.isEmpty()) {
+            flashStatus(st);
+        }
+    }
+
+    private void scheduleBridgeFeedback() {
+        handler.removeCallbacks(pollBridgeFeedbackTask);
+        handler.postDelayed(pollBridgeFeedbackTask, 140);
+    }
+
     private int dp(int v) {
         return Math.round(v * density);
     }
@@ -153,16 +168,28 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         return gd;
     }
 
-    private TextView makeBtn(String label, String bgHex, String textHex, int textSp, View.OnClickListener onClick) {
+    /**
+     * Crisp, ZERO-CLIPPING button factory:
+     *   - setIncludeFontPadding(false) + zero vertical padding fixes the bottom-cut text bug!
+     *   - Uniform auto-size keeps labels large & sharp for low-vision users at ANY button height!
+     */
+    private TextView makeBtn(String label, String bgHex, String textHex, int minSp, int maxSp, View.OnClickListener onClick) {
         TextView tv = new TextView(activity);
         tv.setText(label);
         tv.setTextColor(Color.parseColor(textHex));
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setGravity(Gravity.CENTER);
+        tv.setIncludeFontPadding(false);
+        tv.setMinHeight(0);
+        tv.setMinimumHeight(0);
+        tv.setPadding(dp(4), 0, dp(4), 0);
+        tv.setMaxLines(1);
         tv.setBackground(roundedBg(bgHex, 7, "#475569"));
-        tv.setPadding(dp(6), dp(2), dp(6), dp(2));
-        tv.setSingleLine(true);
+        if (minSp < maxSp) {
+            tv.setAutoSizeTextTypeUniformWithConfiguration(minSp, maxSp, 1, TypedValue.COMPLEX_UNIT_SP);
+        } else {
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, maxSp);
+        }
         if (onClick != null) {
             tv.setOnClickListener(onClick);
         }
@@ -170,16 +197,16 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     }
 
     private void buildTopLeftKeysButton(ViewGroup rootLayout) {
-        floatingKeysBtn = makeBtn("KEYS", "#EB2563EB", "#FFFFFF", 12, null);
+        floatingKeysBtn = makeBtn("KEYS", "#EB2563EB", "#FFFFFF", 10, 13, null);
 
         int defaultX = dp(38);
         int defaultY = dp(28);
         int savedX = prefs.getInt(KEY_KEYS_X, defaultX);
         int savedY = prefs.getInt(KEY_KEYS_Y, defaultY);
-        savedX = Math.max(dp(2), Math.min(savedX, screenW - dp(64)));
-        savedY = Math.max(dp(2), Math.min(savedY, screenH - dp(36)));
+        savedX = Math.max(dp(2), Math.min(savedX, screenW - dp(66)));
+        savedY = Math.max(dp(2), Math.min(savedY, screenH - dp(38)));
 
-        RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(dp(54), dp(26));
+        RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(dp(58), dp(28));
         lp.leftMargin = savedX;
         lp.topMargin = savedY;
         rootLayout.addView(floatingKeysBtn, lp);
@@ -207,8 +234,8 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                             dragged = true;
                         }
                         if (dragged) {
-                            cur.leftMargin = Math.max(dp(2), Math.min(Math.round(startLeft + dx), screenW - dp(64)));
-                            cur.topMargin = Math.max(dp(2), Math.min(Math.round(startTop + dy), screenH - dp(36)));
+                            cur.leftMargin = Math.max(dp(2), Math.min(Math.round(startLeft + dx), screenW - dp(66)));
+                            cur.topMargin = Math.max(dp(2), Math.min(Math.round(startTop + dy), screenH - dp(38)));
                             floatingKeysBtn.setLayoutParams(cur);
                         }
                         return true;
@@ -230,14 +257,14 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     }
 
     private void buildPadPanel(ViewGroup rootLayout) {
-        final int minPadH = dp(170);
-        final int maxPadH = Math.max(dp(240), Math.round(screenH * 0.66f));
-        int defaultPadH = Math.max(dp(205), Math.min(Math.round(screenH * 0.48f), dp(270)));
+        final int minPadH = dp(185);
+        final int maxPadH = Math.max(dp(260), Math.round(screenH * 0.68f));
+        int defaultPadH = Math.max(dp(220), Math.min(Math.round(screenH * 0.50f), dp(285)));
         int savedPadH = Math.max(minPadH, Math.min(prefs.getInt(KEY_PAD_HEIGHT_PX, defaultPadH), maxPadH));
 
         padContainer = new LinearLayout(activity);
         padContainer.setOrientation(LinearLayout.VERTICAL);
-        padContainer.setBackground(roundedBg("#F011151E", 11, "#475569"));
+        padContainer.setBackground(roundedBg("#F211151E", 11, "#475569"));
         padContainer.setPadding(dp(6), dp(2), dp(6), dp(5));
         padContainer.setVisibility(View.GONE);
         padContainer.setClickable(true);
@@ -289,10 +316,10 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams topBarLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(31));
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(32));
         topBarLp.bottomMargin = dp(4);
 
-        modeToggleBtn = makeBtn("CMD", "#2E523A", "#C8F7D6", 12, v -> setTextInputMode(!textInputMode, true));
+        modeToggleBtn = makeBtn("CMD", "#2E523A", "#C8F7D6", 10, 13, v -> setTextInputMode(!textInputMode, true));
 
         LinearLayout centerSlot = new LinearLayout(activity);
         centerSlot.setOrientation(LinearLayout.HORIZONTAL);
@@ -309,6 +336,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         statusTextView.setTextColor(Color.parseColor("#FFD54F"));
         statusTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         statusTextView.setTypeface(Typeface.DEFAULT_BOLD);
+        statusTextView.setIncludeFontPadding(false);
         statusTextView.setSingleLine(true);
         statusTextView.setGravity(Gravity.CENTER_VERTICAL);
         statusTextView.setPadding(dp(8), 0, dp(4), 0);
@@ -316,25 +344,25 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         centerSlot.addView(statusTextView, new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
-        dockToggleBtn = makeBtn("⬆", "#253042", "#93C5FD", 13, v -> toggleDockPosition());
-        padMicBtn = makeBtn("MIC", "#233042", "#FFFFFF", 12, v -> voiceController.toggleListening());
+        dockToggleBtn = makeBtn("⬆", "#253042", "#93C5FD", 12, 15, v -> toggleDockPosition());
+        padMicBtn = makeBtn("MIC", "#233042", "#FFFFFF", 10, 13, v -> voiceController.toggleListening());
         padMicBtn.setOnLongClickListener(v -> {
             voiceController.toggleSpeakEnabled();
             return true;
         });
-        TextView hideBtn = makeBtn("▼", "#353C4B", "#FFFFFF", 13, v -> {
+        TextView hideBtn = makeBtn("▼", "#353C4B", "#FFFFFF", 12, 15, v -> {
             autoOpenedForTextInput = false;
             setPadVisible(false);
         });
 
-        addFixed(topBar, modeToggleBtn, dp(48), dp(30), dp(6));
+        addFixed(topBar, modeToggleBtn, dp(52), dp(31), dp(6));
         topBar.addView(centerSlot, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        addFixed(topBar, dockToggleBtn, dp(38), dp(30), dp(4));
-        addFixed(topBar, padMicBtn, dp(50), dp(30), dp(4));
-        addFixed(topBar, hideBtn, dp(38), dp(30), 0);
+        addFixed(topBar, dockToggleBtn, dp(40), dp(31), dp(4));
+        addFixed(topBar, padMicBtn, dp(54), dp(31), dp(4));
+        addFixed(topBar, hideBtn, dp(40), dp(31), 0);
         padContainer.addView(topBar, topBarLp);
 
-        // --- 3. MIDDLE BODY: LEFT MODIFIERS + BORDERED WRITING CANVAS / NUMPAD ---
+        // --- 3. MIDDLE BODY: CRISP UNCLIPPED LEFT MODIFIERS + SPACIOUS BORDERED CANVAS / NUMPAD ---
         LinearLayout body = new LinearLayout(activity);
         body.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
@@ -344,36 +372,38 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         LinearLayout modCol = new LinearLayout(activity);
         modCol.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams modColLp = new LinearLayout.LayoutParams(
-            dp(54), ViewGroup.LayoutParams.MATCH_PARENT);
+            dp(64), ViewGroup.LayoutParams.MATCH_PARENT);
         modColLp.rightMargin = dp(6);
 
-        modCtrlBtn = makeBtn("CTRL", "#232936", "#E0E6F0", 11, v -> {
+        modCtrlBtn = makeBtn("CTRL", "#232936", "#E0E6F0", 10, 14, v -> {
             modCtrl = !modCtrl;
             refreshModifiers();
         });
-        modShiftBtn = makeBtn("SHIFT", "#232936", "#E0E6F0", 11, v -> {
+        modShiftBtn = makeBtn("SHIFT", "#232936", "#E0E6F0", 10, 14, v -> {
             modShift = !modShift;
             refreshModifiers();
         });
-        modAltBtn = makeBtn("ALT", "#232936", "#E0E6F0", 11, v -> {
+        modAltBtn = makeBtn("ALT", "#232936", "#E0E6F0", 10, 14, v -> {
             modAlt = !modAlt;
             refreshModifiers();
         });
-        TextView tabKeyBtn = makeBtn("TAB", "#26364A", "#90CAF9", 11, v -> {
-            BFKeyInjector.executeShortcut("TAB", false, false, false);
-            flashStatus("✓ Tab");
+        TextView tabKeyBtn = makeBtn("TAB", "#26364A", "#90CAF9", 10, 14, v -> {
+            BFBlenderBridge.clearStatus();
+            BFKeyInjector.executeShortcut("TAB", modCtrl, modShift, modAlt);
+            clearModifiers();
+            scheduleBridgeFeedback();
         });
-        TextView escKeyBtn = makeBtn("ESC", "#5F2424", "#FECACA", 11, v -> {
+        TextView escKeyBtn = makeBtn("ESC", "#5F2424", "#FECACA", 10, 14, v -> {
             cancelPendingRecognize();
             inkCanvas.clearInk();
             BFKeyInjector.sendKey(KeyEvent.KEYCODE_ESCAPE);
             flashStatus("✓ ESC");
         });
 
-        addWeightedV(modCol, modCtrlBtn, dp(3));
-        addWeightedV(modCol, modShiftBtn, dp(3));
-        addWeightedV(modCol, modAltBtn, dp(3));
-        addWeightedV(modCol, tabKeyBtn, dp(3));
+        addWeightedV(modCol, modCtrlBtn, dp(4));
+        addWeightedV(modCol, modShiftBtn, dp(4));
+        addWeightedV(modCol, modAltBtn, dp(4));
+        addWeightedV(modCol, tabKeyBtn, dp(4));
         addWeightedV(modCol, escKeyBtn, 0);
         body.addView(modCol, modColLp);
 
@@ -396,12 +426,12 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         bottomBar.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams botLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
 
-        numToggleBtn = makeBtn("123", "#253042", "#E2E8F0", 13, v -> showTab(!showingNumpad));
-        spaceBarBtn = makeBtn("SEND / SPACE", "#222938", "#CBD5E1", 12, v -> handleSpacePressed());
+        numToggleBtn = makeBtn("123", "#253042", "#E2E8F0", 11, 15, v -> showTab(!showingNumpad));
+        spaceBarBtn = makeBtn("SEND", "#222938", "#CBD5E1", 11, 14, v -> handleSpacePressed());
 
-        bkspBtn = makeBtn("⌫", "#2B3240", "#FFFFFF", 15, v -> {
+        bkspBtn = makeBtn("⌫", "#2B3240", "#FFFFFF", 14, 18, v -> {
             if (inkCanvas.hasStrokes()) {
                 cancelPendingRecognize();
                 inkCanvas.clearInk();
@@ -418,20 +448,21 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             cancelPendingRecognize();
             inkCanvas.clearInk();
             currentWordBuffer = "";
+            lastCommittedChunk = "";
             lastCommittedChunkLen = 0;
             BFKeyInjector.sendClearTextField();
             flashStatus("Field Cleared");
             return true;
         });
 
-        enterBtn = makeBtn("↵", "#1E6F43", "#FFFFFF", 16, v -> handleEnterPressed());
+        enterBtn = makeBtn("↵", "#1E6F43", "#FFFFFF", 15, 19, v -> handleEnterPressed());
 
-        addFixed(bottomBar, numToggleBtn, dp(72), dp(33), dp(6));
-        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(0, dp(33), 1f);
+        addFixed(bottomBar, numToggleBtn, dp(74), dp(35), dp(6));
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(0, dp(35), 1f);
         spLp.rightMargin = dp(6);
         bottomBar.addView(spaceBarBtn, spLp);
-        addFixed(bottomBar, bkspBtn, dp(64), dp(33), dp(6));
-        addFixed(bottomBar, enterBtn, dp(68), dp(33), 0);
+        addFixed(bottomBar, bkspBtn, dp(66), dp(35), dp(6));
+        addFixed(bottomBar, enterBtn, dp(70), dp(35), 0);
 
         padContainer.addView(bottomBar, botLp);
 
@@ -453,8 +484,9 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             }
 
             @Override
-            public void onStrokeFinished(Ink inkSnapshot) {
+            public void onStrokeFinished(Ink inkSnapshot, int generation) {
                 pendingInk = inkSnapshot;
+                pendingInkGen = generation;
                 scheduleRecognize();
             }
         });
@@ -465,26 +497,26 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         numpadPane.setOrientation(LinearLayout.VERTICAL);
 
         final String[][] labels = {
-            {"7 Top",   "8 Up",    "9 Opp",   "/ Iso",   "F3 Srch", "DEL"},
+            {"7 Top",   "8 Up",    "9 Opp",   "/ Iso",   "F3 Srch", "F2 Ren"},
             {"4 Left",  "5 Ortho", "6 Right", "+ In",    "1 Vtx",   "2 Edg"},
-            {"1 Front", "2 Down",  "3 Side",  "- Out",   "3 Fac",   "A All"},
-            {"0 Cam",   ". Aim",   "G Move",  "R Rot",   "S Scale", "E Ext"},
+            {"1 Front", "2 Down",  "3 Side",  "- Out",   "3 Fac",   "Home"},
+            {"0 Cam",   ". Aim",   "~ View",  "G Move",  "R Rot",   "DEL"},
         };
         final String[][] actions = {
-            {"N:7", "N:8", "N:9", "N:/", "K:F3", "K:X"},
+            {"N:7", "N:8", "N:9", "N:/", "K:F3", "K:F2"},
             {"N:4", "N:5", "N:6", "N:+", "K:1",  "K:2"},
-            {"N:1", "N:2", "N:3", "N:-", "K:3",  "K:A"},
-            {"N:0", "N:.", "K:G", "K:R", "K:S",  "K:E"},
+            {"N:1", "N:2", "N:3", "N:-", "K:3",  "K:HOME"},
+            {"N:0", "N:.", "K:~", "K:G", "K:R",  "K:X"},
         };
         final int[][] fallbacks = {
             {KeyEvent.KEYCODE_NUMPAD_7, KeyEvent.KEYCODE_NUMPAD_8, KeyEvent.KEYCODE_NUMPAD_9,
-             KeyEvent.KEYCODE_NUMPAD_DIVIDE, KeyEvent.KEYCODE_F3, KeyEvent.KEYCODE_X},
+             KeyEvent.KEYCODE_NUMPAD_DIVIDE, KeyEvent.KEYCODE_F3, KeyEvent.KEYCODE_F2},
             {KeyEvent.KEYCODE_NUMPAD_4, KeyEvent.KEYCODE_NUMPAD_5, KeyEvent.KEYCODE_NUMPAD_6,
              KeyEvent.KEYCODE_NUMPAD_ADD, KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_2},
             {KeyEvent.KEYCODE_NUMPAD_1, KeyEvent.KEYCODE_NUMPAD_2, KeyEvent.KEYCODE_NUMPAD_3,
-             KeyEvent.KEYCODE_NUMPAD_SUBTRACT, KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_A},
-            {KeyEvent.KEYCODE_NUMPAD_0, KeyEvent.KEYCODE_NUMPAD_DOT, KeyEvent.KEYCODE_G,
-             KeyEvent.KEYCODE_R, KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_E},
+             KeyEvent.KEYCODE_NUMPAD_SUBTRACT, KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_MOVE_HOME},
+            {KeyEvent.KEYCODE_NUMPAD_0, KeyEvent.KEYCODE_NUMPAD_DOT, KeyEvent.KEYCODE_GRAVE,
+             KeyEvent.KEYCODE_G, KeyEvent.KEYCODE_R, KeyEvent.KEYCODE_X},
         };
 
         for (int r = 0; r < labels.length; r++) {
@@ -500,14 +532,16 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 final int fb = fallbacks[r][c];
                 String bg = (c < 3) ? "#1F2633" : (c == 3 ? "#293345" : "#253A34");
                 if ("DEL".equals(lbl)) bg = "#5C2626";
-                TextView btn = makeBtn(lbl, bg, "#FFFFFF", 12, v -> {
+                TextView btn = makeBtn(lbl, bg, "#FFFFFF", 10, 15, v -> {
+                    BFBlenderBridge.clearStatus();
                     if (act.startsWith("N:")) {
-                        BFKeyInjector.executeNumpad(act.substring(2), modCtrl, fb);
+                        BFKeyInjector.executeNumpad(act.substring(2), modCtrl, modShift, modAlt, fb);
                     } else {
                         BFKeyInjector.executeShortcut(act.substring(2), modCtrl, modShift, modAlt);
                     }
                     flashStatus("✓ " + lbl);
                     clearModifiers();
+                    scheduleBridgeFeedback();
                 });
                 LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
@@ -545,15 +579,15 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         if (inkCanvas.hasStrokes() && pendingInk != null) {
             final boolean appendSpace = textInputMode;
             cancelPendingRecognize();
-            recognizeNow(pendingInk, appendSpace, false);
+            recognizeNow(pendingInk, pendingInkGen, appendSpace, false);
             return;
         }
         if (textInputMode) {
             BFKeyInjector.sendText(" ");
             currentWordBuffer = "";
+            lastCommittedChunk = "";
             lastCommittedChunkLen = 0;
         } else {
-            // In CMD mode, do NOT send KEYCODE_SPACE (that accidentally starts Timeline animation!)
             flashStatus("Write shortcut first");
         }
     }
@@ -561,10 +595,11 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private void handleEnterPressed() {
         if (inkCanvas.hasStrokes() && pendingInk != null) {
             cancelPendingRecognize();
-            recognizeNow(pendingInk, false, true);
+            recognizeNow(pendingInk, pendingInkGen, false, true);
             return;
         }
         currentWordBuffer = "";
+        lastCommittedChunk = "";
         lastCommittedChunkLen = 0;
         BFKeyInjector.sendKey(KeyEvent.KEYCODE_ENTER);
         flashStatus("✓ Enter");
@@ -580,6 +615,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             showTab(false);
             setTextInputMode(true, false);
             currentWordBuffer = "";
+            lastCommittedChunk = "";
             lastCommittedChunkLen = 0;
         });
         return true;
@@ -589,6 +625,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     public void onHideTextInput() {
         handler.post(() -> {
             currentWordBuffer = "";
+            lastCommittedChunk = "";
             lastCommittedChunkLen = 0;
             if (textInputMode) {
                 setTextInputMode(false, false);
@@ -649,19 +686,26 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         cancelPendingRecognize();
         long delay = textInputMode ? TXT_RECOGNIZE_DELAY_MS : CMD_RECOGNIZE_DELAY_MS;
         recognizeTask = () -> {
-            if (pendingInk != null) {
-                recognizeNow(pendingInk, false, false);
+            if (pendingInk != null && !inkCanvas.isActivelyDrawing()) {
+                recognizeNow(pendingInk, pendingInkGen, false, false);
             }
         };
         handler.postDelayed(recognizeTask, delay);
     }
 
-    private void recognizeNow(final Ink inkToRecognize, final boolean appendSpaceAfter, final boolean sendEnterAfter) {
+    private void recognizeNow(final Ink inkToRecognize, final int gen, final boolean appendSpaceAfter, final boolean sendEnterAfter) {
         if (!mlReady || mlRecognizer == null) {
             flashStatus("Ink model loading...");
             return;
         }
+        // Clear canvas synchronously NOW (only if user is NOT actively drawing a new stroke!)
+        // so async ML Kit callbacks can NEVER kill a live stroke mid-draw!
+        if (!inkCanvas.clearInkIfGeneration(gen)) {
+            return;
+        }
         pendingInk = null;
+        pendingInkGen = -1;
+
         float cw = Math.max(100f, inkCanvas.getWidth());
         float ch = Math.max(80f, inkCanvas.getHeight());
         String preCtx = textInputMode ? currentWordBuffer : "";
@@ -674,18 +718,18 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         mlRecognizer.recognize(inkToRecognize, ctx)
             .addOnSuccessListener(result -> {
                 List<RecognitionCandidate> cands = result.getCandidates();
-                inkCanvas.clearInk();
                 if (cands == null || cands.isEmpty()) {
                     return;
                 }
                 String chosen = pickBestCandidate(cands);
-                populateCandidateChips(cands);
+                populateCandidateChips(cands, chosen);
                 dispatchRecognized(chosen, false);
 
                 if (appendSpaceAfter && textInputMode) {
                     handler.postDelayed(() -> {
                         BFKeyInjector.sendText(" ");
                         currentWordBuffer = "";
+                        lastCommittedChunk = "";
                         lastCommittedChunkLen = 0;
                     }, 90);
                 }
@@ -693,29 +737,20 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                     handler.postDelayed(() -> {
                         BFKeyInjector.sendKey(KeyEvent.KEYCODE_ENTER);
                         currentWordBuffer = "";
+                        lastCommittedChunk = "";
                         lastCommittedChunkLen = 0;
                     }, 150);
                 }
             })
-            .addOnFailureListener(e -> {
-                Log.e(TAG, "Recognition error", e);
-                inkCanvas.clearInk();
-            });
+            .addOnFailureListener(e -> Log.e(TAG, "Recognition error", e));
     }
 
-    /**
-     * Smart multi-candidate selector for CMD mode:
-     *   1. Checks top 5 candidates for a clean exact transform (e.g. SX5, SX9, RZ45, GZ-2).
-     *   2. Automatically fixes SXS -> SX5, 5x5 -> SX5, SXD -> SX0 via sanitizeCmdCandidate().
-     *   3. Resolves single-letter '5' -> 'S' (Scale) when candidate #2 is 'S'/'s'.
-     */
     private String pickBestCandidate(List<RecognitionCandidate> cands) {
         String top = cands.get(0).getText().trim();
         if (textInputMode) {
             return top;
         }
 
-        // Single-char S vs 5 fix
         if ("5".equals(top) && cands.size() > 1) {
             String second = cands.get(1).getText().trim();
             if ("S".equalsIgnoreCase(second)) {
@@ -723,17 +758,14 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             }
         }
 
-        // Multi-character CMD input: prefer first candidate that parses as a valid exact transform!
         if (top.length() >= 2) {
             int limit = Math.min(5, cands.size());
-            // Pass 1: exact un-mutated transform match among top 5
             for (int i = 0; i < limit; i++) {
                 String t = cands.get(i).getText().trim().replaceAll("\\s+", "").toUpperCase();
                 if (BFKeyInjector.parseExactTransform(t) != null && t.equals(BFKeyInjector.sanitizeCmdCandidate(t))) {
                     return t;
                 }
             }
-            // Pass 2: sanitized transform match (e.g. SXS -> SX5, 5x5 -> SX5)
             for (int i = 0; i < limit; i++) {
                 String raw = cands.get(i).getText().trim();
                 BFKeyInjector.ParsedTransform pt = BFKeyInjector.parseExactTransform(raw);
@@ -745,19 +777,25 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         return top;
     }
 
-    private void populateCandidateChips(List<RecognitionCandidate> cands) {
+    private void populateCandidateChips(List<RecognitionCandidate> cands, final String committedText) {
         candidateStrip.removeAllViews();
         int limit = Math.min(3, cands.size());
         for (int i = 0; i < limit; i++) {
             final String rawText = cands.get(i).getText().trim();
             if (rawText.isEmpty()) continue;
             final String display = textInputMode ? rawText : BFKeyInjector.sanitizeCmdCandidate(rawText);
-            TextView chip = makeBtn(display, i == 0 ? "#254E8A" : "#1E2534", "#FFFFFF", 11, v -> {
+            final boolean isAlreadyActive = display.equalsIgnoreCase(committedText);
+            TextView chip = makeBtn(display, isAlreadyActive ? "#254E8A" : "#1E2534", "#FFFFFF", 10, 12, v -> {
+                // Never double-type when user taps the already-committed active chip!
+                if (textInputMode && display.equals(lastCommittedChunk)) {
+                    return;
+                }
                 dispatchRecognized(display, true);
             });
             LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(26));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
             cLp.rightMargin = dp(4);
+            chip.setPadding(dp(8), 0, dp(8), 0);
             candidateStrip.addView(chip, cLp);
         }
     }
@@ -778,12 +816,13 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 BFKeyInjector.sendText(clean);
                 currentWordBuffer = currentWordBuffer + clean;
             }
+            lastCommittedChunk = clean;
             lastCommittedChunkLen = clean.length();
             return;
         }
 
         // CMD mode:
-        // 1. Exact Multi-Letter Transform (e.g. SX9, SZ5, SY-1.5, RZ45, GZ2) -> Blender Python Bridge!
+        // 1. Exact Multi-Letter Transform (e.g. SX5, SY10, SZ-2, RZ45, GZ3)
         BFKeyInjector.ParsedTransform pt = BFKeyInjector.parseExactTransform(clean);
         if (pt != null && !modCtrl && !modShift && !modAlt) {
             boolean undoPrevFirst = fromAltChip && (System.currentTimeMillis() - lastTransformAppliedMs) < 10000L;
@@ -802,19 +841,21 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             return;
         }
 
-        // 2. Single-Letter Blender Shortcut (G, R, S, W, N, T, X, Z, Ctrl+R, Shift+A, etc.) -> Tool-Synced Bridge!
+        // 2. ANY Real Blender Keymap Shortcut (A-Z, 0-9, F1-F12, symbols + Ctrl/Shift/Alt!)
         String norm = BFKeyInjector.sanitizeCmdCandidate(clean);
-        if (BFKeyInjector.isSingleKey(norm)) {
+        if (BFKeyInjector.isSingleOrFuncKey(norm)) {
+            BFBlenderBridge.clearStatus();
             String sent = BFKeyInjector.executeShortcut(norm, modCtrl, modShift, modAlt);
             if (!sent.isEmpty()) {
                 flashStatus("✓ " + sent);
                 clearModifiers();
+                scheduleBridgeFeedback();
             }
             return;
         }
 
-        // 3. Natural command word written in CMD mode (e.g. "Add cube", "Undo", "Wireframe")
-        if (voiceController.tryExecuteNaturalCommand(clean, false)) {
+        // 3. ANY Real Blender Operator written by name in CMD mode (e.g. "Spin", "Subdivide", "Add cube")
+        if (voiceController.tryExecuteUniversalCommand(clean, false)) {
             clearModifiers();
             return;
         }
@@ -825,18 +866,19 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private void setTextInputMode(boolean txtMode, boolean showToast) {
         textInputMode = txtMode;
         currentWordBuffer = "";
+        lastCommittedChunk = "";
         lastCommittedChunkLen = 0;
         inkCanvas.setTxtModeVisual(txtMode);
         if (textInputMode) {
             modeToggleBtn.setText("TXT");
             modeToggleBtn.setBackground(roundedBg("#92400E", 7, "#FCD34D"));
-            inkCanvas.setHintText("TXT Mode — write words (Res -> olu -> tion) • SPACE for next word");
+            inkCanvas.setHintText("TXT Mode — write words (Search / File / Rename) • SPACE for next word");
             spaceBarBtn.setText("SPACE");
             if (showToast) flashStatus("TXT Mode");
         } else {
             modeToggleBtn.setText("CMD");
             modeToggleBtn.setBackground(roundedBg("#2E523A", 7, "#66BB6A"));
-            inkCanvas.setHintText("CMD Mode — G, R, S, N, T, SX9, SZ5, RZ45, Ctrl+R");
+            inkCanvas.setHintText("CMD — Any Blender shortcut (G, R, S, Ctrl+Tab, SX5, F3)");
             spaceBarBtn.setText("SEND");
             if (showToast) flashStatus("CMD Mode");
         }
@@ -873,7 +915,6 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             cancelPendingRecognize();
             inkCanvas.clearInk();
             candidateStrip.removeAllViews();
-            // Prevent getting accidentally trapped in TXT mode when re-opening keyboard!
             if (textInputMode && !autoOpenedForTextInput) {
                 setTextInputMode(false, false);
             }
@@ -946,6 +987,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         if (text == null || text.isEmpty()) return;
         BFKeyInjector.sendText(text);
         currentWordBuffer = "";
+        lastCommittedChunk = text;
         lastCommittedChunkLen = text.length();
     }
 
@@ -963,6 +1005,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         SDLActivity.bfTextInputHook = null;
         cancelPendingRecognize();
         handler.removeCallbacks(clearStatusTask);
+        handler.removeCallbacks(pollBridgeFeedbackTask);
         voiceController.destroy();
         if (mlRecognizer != null) {
             try { mlRecognizer.close(); } catch (Throwable ignored) {}
