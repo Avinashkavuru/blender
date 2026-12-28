@@ -5,25 +5,29 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.Rect;
 import android.graphics.RectF;
+import android.os.Build;
 import android.view.MotionEvent;
 import android.view.View;
 
 import com.google.mlkit.vision.digitalink.Ink;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
- * V12 High-Contrast Handwriting Surface with Mode-Colored Active Border:
- *   - CMD mode: crisp Sky-Blue border (#38BDF8)
- *   - TXT mode: warm Amber-Orange border (#F59E0B) — impossible to confuse modes!
- *   - While actively writing: bright Gold border (#FFD54F).
+ * V13 Bulletproof Handwriting Canvas:
+ *   1. Generation-locked: async ML Kit callbacks can NEVER erase a live stroke mid-draw!
+ *   2. Android 10-17 System Gesture Exclusion: prevents edge/back/home swipes from stealing
+ *      horizontal handwriting strokes anywhere inside the bordered box!
+ *   3. Crisp Mode-Colored Border: Sky-Blue (CMD), Amber-Orange (TXT), Gold (drawing).
  */
 public final class BFInkCanvasView extends View {
     public interface StrokeListener {
         void onStrokeStarted();
-        void onStrokeFinished(Ink inkSnapshot);
+        void onStrokeFinished(Ink inkSnapshot, int generation);
     }
 
     private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -42,7 +46,8 @@ public final class BFInkCanvasView extends View {
     private StrokeListener strokeListener;
     private boolean activelyDrawing = false;
     private boolean txtModeVisual = false;
-    private String hintText = "Handwrite shortcuts: G, R, S, SX9, SZ5, RZ45, Ctrl+R";
+    private int inkGeneration = 0;
+    private String hintText = "CMD — Any Blender shortcut (G, R, S, Ctrl+Tab, SX5, F3)";
 
     public BFInkCanvasView(Context context) {
         super(context);
@@ -62,7 +67,7 @@ public final class BFInkCanvasView extends View {
 
         strokePaint.setColor(Color.parseColor("#FFD54F"));
         strokePaint.setStyle(Paint.Style.STROKE);
-        strokePaint.setStrokeWidth(6.8f * density);
+        strokePaint.setStrokeWidth(6.5f * density);
         strokePaint.setStrokeCap(Paint.Cap.ROUND);
         strokePaint.setStrokeJoin(Paint.Join.ROUND);
 
@@ -88,13 +93,33 @@ public final class BFInkCanvasView extends View {
         invalidate();
     }
 
+    public boolean isActivelyDrawing() {
+        return activelyDrawing;
+    }
+
+    public int getInkGeneration() {
+        return inkGeneration;
+    }
+
     public void clearInk() {
+        inkGeneration++;
         paths.clear();
         completedStrokes.clear();
         currentPath = null;
         currentStrokeBuilder = null;
         activelyDrawing = false;
         invalidate();
+    }
+
+    /**
+     * Safely clears ink ONLY if the user has NOT started a newer stroke!
+     */
+    public boolean clearInkIfGeneration(int expectedGen) {
+        if (activelyDrawing || inkGeneration != expectedGen) {
+            return false;
+        }
+        clearInk();
+        return true;
     }
 
     public boolean hasStrokes() {
@@ -110,6 +135,18 @@ public final class BFInkCanvasView extends View {
             b.addStroke(s);
         }
         return b.build();
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            int w = right - left;
+            int h = bottom - top;
+            if (w > 0 && h > 0) {
+                setSystemGestureExclusionRects(Collections.singletonList(new Rect(0, 0, w, h)));
+            }
+        }
     }
 
     @Override
@@ -177,6 +214,7 @@ public final class BFInkCanvasView extends View {
                 if (getParent() != null) {
                     getParent().requestDisallowInterceptTouchEvent(true);
                 }
+                inkGeneration++;
                 activelyDrawing = true;
                 currentPath = new Path();
                 currentPath.moveTo(x, y);
@@ -218,7 +256,7 @@ public final class BFInkCanvasView extends View {
                     if (strokeListener != null) {
                         Ink snap = getInkSnapshot();
                         if (snap != null) {
-                            strokeListener.onStrokeFinished(snap);
+                            strokeListener.onStrokeFinished(snap, inkGeneration);
                         }
                     }
                 }
