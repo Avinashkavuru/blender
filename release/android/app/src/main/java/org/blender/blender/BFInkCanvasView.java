@@ -15,9 +15,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * V11 Spacious High-Contrast Handwriting Surface with CLEAR VISIBLE EDGE BORDER.
- * 100% of the bordered rectangle is active touchable writing space (zero dead zones!).
- * Border glows sky-blue when ready and golden-amber while actively drawing.
+ * V12 High-Contrast Handwriting Surface with Mode-Colored Active Border:
+ *   - CMD mode: crisp Sky-Blue border (#38BDF8)
+ *   - TXT mode: warm Amber-Orange border (#F59E0B) — impossible to confuse modes!
+ *   - While actively writing: bright Gold border (#FFD54F).
  */
 public final class BFInkCanvasView extends View {
     public interface StrokeListener {
@@ -40,7 +41,8 @@ public final class BFInkCanvasView extends View {
     private Ink.Stroke.Builder currentStrokeBuilder;
     private StrokeListener strokeListener;
     private boolean activelyDrawing = false;
-    private String hintText = "Handwrite here! (G, S, R, SX1.5, SZ5, Ctrl+R)";
+    private boolean txtModeVisual = false;
+    private String hintText = "Handwrite shortcuts: G, R, S, SX9, SZ5, RZ45, Ctrl+R";
 
     public BFInkCanvasView(Context context) {
         super(context);
@@ -74,6 +76,11 @@ public final class BFInkCanvasView extends View {
 
     public void setStrokeListener(StrokeListener listener) {
         this.strokeListener = listener;
+    }
+
+    public void setTxtModeVisual(boolean isTxt) {
+        this.txtModeVisual = isTxt;
+        invalidate();
     }
 
     public void setHintText(String text) {
@@ -116,30 +123,28 @@ public final class BFInkCanvasView extends View {
         float radius = 9.0f * density;
         boxRect.set(inset, inset, w - inset, h - inset);
 
-        // Distinct inner canvas background + crisp bright border showing EXACT active writing bounds!
         canvas.drawRoundRect(boxRect, radius, radius, bgPaint);
-        borderPaint.setColor(Color.parseColor(activelyDrawing ? "#FFD54F" : "#38BDF8"));
+
+        String borderHex = activelyDrawing ? "#FFD54F" : (txtModeVisual ? "#F59E0B" : "#38BDF8");
+        String cornerHex = activelyDrawing ? "#FFE082" : (txtModeVisual ? "#FCD34D" : "#7DD3FC");
+        borderPaint.setColor(Color.parseColor(borderHex));
+        cornerPaint.setColor(Color.parseColor(cornerHex));
         canvas.drawRoundRect(boxRect, radius, radius, borderPaint);
 
-        // Subtle high-visibility corner ticks so low-vision users immediately spot the writing edge
         float tick = 14f * density;
         float l = inset + 2f * density;
         float t = inset + 2f * density;
         float r = w - inset - 2f * density;
         float b = h - inset - 2f * density;
-        cornerPaint.setColor(Color.parseColor(activelyDrawing ? "#FFE082" : "#7DD3FC"));
-        // Top-left & Top-right
         canvas.drawLine(l, t + tick, l, t, cornerPaint);
         canvas.drawLine(l, t, l + tick, t, cornerPaint);
         canvas.drawLine(r - tick, t, r, t, cornerPaint);
         canvas.drawLine(r, t, r, t + tick, cornerPaint);
-        // Bottom-left & Bottom-right
         canvas.drawLine(l, b - tick, l, b, cornerPaint);
         canvas.drawLine(l, b, l + tick, b, cornerPaint);
         canvas.drawLine(r - tick, b, r, b, cornerPaint);
         canvas.drawLine(r, b, r, b - tick, cornerPaint);
 
-        // Subtle writing baseline
         canvas.drawLine(w * 0.05f, h * 0.78f, w * 0.95f, h * 0.78f, guidePaint);
 
         if (paths.isEmpty() && currentPath == null && hintText != null) {
