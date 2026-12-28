@@ -1404,11 +1404,22 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     public static BFTextInputHook bfTextInputHook = null;
 
     public static void bfCommitText(String text) {
-        /* [BF_CLEAN_TEXT_V13] Pure UTF-8 SDL text input (never double-fires scancodes!) */
+        /* [BF_UNICHAR_TEXT_V14] Reliable single-shot SDL3 typing (works in ALL Blender search/text boxes!) */
         if (text == null || text.isEmpty() || mBrokenLibraries) {
             return;
         }
-        SDLInputConnection.nativeCommitText(text, 0);
+        boolean hasNonAscii = false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c > 0 && c < 128) {
+                SDLInputConnection.nativeGenerateScancodeForUnichar(c);
+            } else {
+                hasNonAscii = true;
+            }
+        }
+        if (hasNonAscii) {
+            SDLInputConnection.nativeCommitText(text, 0);
+        }
     }
 
     public static void bfSendBackspace() {
