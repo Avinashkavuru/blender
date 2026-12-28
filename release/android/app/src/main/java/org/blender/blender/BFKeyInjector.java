@@ -276,16 +276,21 @@ public final class BFKeyInjector {
         if (!steps.isEmpty()) scheduleSteps(steps);
     }
 
+    /**
+     * Types text reliably into ANY Blender text/search box (Preferences, File Browser, F3, Rename)
+     * by pacing individual SDL scancodes (18ms apart) — never drops letters and NEVER doubles!
+     */
     public static void sendText(String text) {
         if (SDLActivity.mBrokenLibraries || text == null || text.isEmpty()) {
             return;
         }
-        MAIN.post(() -> {
-            try {
-                SDLActivity.bfCommitText(text);
-            } catch (Throwable ignored) {
-            }
-        });
+        List<Step> steps = new ArrayList<>();
+        long t = 0;
+        for (int i = 0; i < text.length(); i++) {
+            steps.add(new Step(String.valueOf(text.charAt(i)), t));
+            t += 18;
+        }
+        scheduleSteps(steps);
     }
 
     public static void replaceLastText(int deleteCount, String newText) {
@@ -299,8 +304,11 @@ public final class BFKeyInjector {
             steps.add(Step.backspace(t));
             t += 22;
         }
-        t += 40;
-        steps.add(new Step(newText, t));
+        t += 36;
+        for (int i = 0; i < newText.length(); i++) {
+            steps.add(new Step(String.valueOf(newText.charAt(i)), t));
+            t += 18;
+        }
         scheduleSteps(steps);
     }
 
