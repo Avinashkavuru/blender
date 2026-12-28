@@ -13,7 +13,6 @@ import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.util.Log;
-import android.view.KeyEvent;
 
 import java.util.ArrayList;
 import java.util.Locale;
@@ -21,16 +20,15 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * V12 Continuous On-Demand Voice Command Engine for Blender Android.
- * Key V12 upgrades:
- *   1. CONTINUOUS MODE: stays ON and automatically restarts listening after every command
- *      or silence until the user explicitly taps STOP!
- *   2. AUTO-RECOVERY from Android 12-17 Mic Error 11 (ERROR_SERVER_DISCONNECTED) & Error 5
- *      (ERROR_CLIENT): cleanly tears down recognizer, waits 500ms, and re-binds seamlessly.
- *   3. FIXED NO-SPACE AXIS REGEX: "Scale X1", "Scale X5", "Scale Y9", "Scale Z10" ALL extract
- *      both the axis AND the exact number (previously \b failed on "x1"!).
- *   4. DIRECT PYTHON BRIDGE EXECUTION: "Add a cube", "Add sphere", "Scale Z 10", "Wireframe",
- *      "Solid", "Sidebar", "Toolbar", "Reset scale" run directly & accurately inside Blender!
+ * V13 Universal Voice Engine — ZERO fake subset!
+ *   1. Spoken shortcuts ("Shift A", "Control R", "Control Tab", "Alt Z", "F3", "Numpad 7")
+ *      -> directly dispatched to Blender's REAL active Keymaps!
+ *   2. Exact numeric transforms ("Scale X 5", "Rotate Y 45", "Grab Z -2", "Extrude 0.5")
+ *      -> exact Blender Python execution with tool sync & Undo!
+ *   3. ANY OTHER spoken Blender command ("Spin", "Subdivide", "Shade Smooth", "Add Cube",
+ *      "Bridge Edge Loops", "Origin to Geometry", "Smart UV Project", "Zoom In", etc.)
+ *      -> sent directly to bf_native_bridge.py's dynamic ~2,000+ REAL Blender operator index!
+ *   4. Continuous listening until STOP + auto-recovery from Error 11/5/8 + live bridge feedback!
  */
 public final class BFVoiceController {
     public static final int REQ_RECORD_AUDIO = 9401;
@@ -50,21 +48,27 @@ public final class BFVoiceController {
     private SpeechRecognizer recognizer;
     private TextToSpeech tts;
     private boolean ttsReady = false;
-    private boolean speakEnabled = false; // Silent by default in continuous mode so mic never hears TTS; long-press MIC to enable
+    private boolean speakEnabled = false;
     private boolean continuousActive = false;
     private boolean sessionListening = false;
     private boolean pendingStartAfterPermission = false;
     private int consecutiveHardErrors = 0;
     private String lastPartialText = "";
 
-    // Matches axis even when glued to digits: "scale x5", "scale y9", "scale z10", "scale x 1.5", "rotate z-45"
     private static final Pattern AXIS_PAT =
         Pattern.compile("\\b(?:(x|ex|eggs)|(y|why)|(z|zed|zee))(?=[\\s\\d.+-]|$)");
     private static final Pattern NUMBER_PAT =
         Pattern.compile("(-?\\d+(?:\\.\\d+)?)");
 
+    // Matches spoken keyboard shortcuts: "shift a", "control r", "ctrl shift z", "alt z", "control tab", "f3", "numpad 7"
+    private static final Pattern SPOKEN_CHORD_PAT =
+        Pattern.compile("^((?:(?:control|ctrl|shift|alt)\\s+)+)([a-z0-9]|tab|space|enter|escape|delete|home|f(?:1[0-2]|[1-9]))$");
+    private static final Pattern SPOKEN_NUMPAD_PAT =
+        Pattern.compile("^(?:(?:(control|ctrl)\\s+)?(?:numpad|num pad)\\s+([0-9]|dot|point|slash|plus|minus))$");
+
     private final Runnable listenWatchdog = this::onWatchdogTimeout;
     private final Runnable restartSessionTask = this::startSessionNow;
+    private final Runnable pollBridgeStatusTask = this::pollBridgeStatus;
 
     public BFVoiceController(Activity activity, Listener listener) {
         this.activity = activity;
@@ -87,6 +91,21 @@ public final class BFVoiceController {
         } catch (Throwable t) {
             Log.w(TAG, "TTS init skipped", t);
         }
+    }
+
+    private void pollBridgeStatus() {
+        String st = BFBlenderBridge.consumeStatus();
+        if (st != null && !st.isEmpty()) {
+            notifyState(continuousActive, st);
+            if (st.startsWith("✓ ")) {
+                speak(st.substring(2));
+            }
+        }
+    }
+
+    private void scheduleStatusPoll() {
+        handler.removeCallbacks(pollBridgeStatusTask);
+        handler.postDelayed(pollBridgeStatusTask, 140);
     }
 
     public boolean isSpeakEnabled() {
@@ -209,7 +228,6 @@ public final class BFVoiceController {
                     }
                     if (!continuousActive) return;
 
-                    // Soft silence/no-match errors: restart cleanly without nagging!
                     if (error == SpeechRecognizer.ERROR_NO_MATCH ||
                         error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                         consecutiveHardErrors = 0;
@@ -217,8 +235,6 @@ public final class BFVoiceController {
                         return;
                     }
 
-                    // Transient Android 12-17 service disconnects (Error 11, Error 5, Error 8):
-                    // Auto-recover smoothly up to 5 times!
                     consecutiveHardErrors++;
                     if (consecutiveHardErrors <= 5 &&
                         (error == 11 || error == SpeechRecognizer.ERROR_CLIENT ||
@@ -230,7 +246,6 @@ public final class BFVoiceController {
                         return;
                     }
 
-                    // Hard failure (e.g. mic hardware locked by screen recorder or no permission)
                     continuousActive = false;
                     notifyState(false, errorLabel(error));
                 }
@@ -246,7 +261,6 @@ public final class BFVoiceController {
                         handleSpokenResult(spoken.trim());
                     }
                     if (continuousActive) {
-                        // Brief pause (longer if TTS is on so mic doesn't hear itself) then keep listening!
                         scheduleRestart(speakEnabled ? 1100 : 420);
                     }
                 }
@@ -293,6 +307,7 @@ public final class BFVoiceController {
     public void destroy() {
         continuousActive = false;
         handler.removeCallbacks(restartSessionTask);
+        handler.removeCallbacks(pollBridgeStatusTask);
         teardownRecognizer();
         if (tts != null) {
             try { tts.stop(); tts.shutdown(); } catch (Throwable ignored) {}
@@ -319,7 +334,6 @@ public final class BFVoiceController {
     private void handleSpokenResult(String rawSpoken) {
         if (rawSpoken == null || rawSpoken.trim().isEmpty()) return;
         String lower = rawSpoken.toLowerCase(Locale.US).trim();
-        // Voice stop phrase so user can stop hands-free too!
         if (lower.equals("stop mic") || lower.equals("stop listening") || lower.equals("mic off")) {
             stopListening();
             return;
@@ -329,19 +343,24 @@ public final class BFVoiceController {
             notifyState(continuousActive, "✓ " + rawSpoken.trim());
             return;
         }
-        if (!tryExecuteNaturalCommand(rawSpoken, true)) {
-            notifyState(continuousActive, "Heard: " + rawSpoken);
-        }
+        tryExecuteUniversalCommand(rawSpoken, true);
     }
 
-    public boolean tryExecuteNaturalCommand(String rawSpoken, boolean speakAck) {
+    /**
+     * Universal Command Executor shared by Voice & Handwriting:
+     *   1. Keyboard toggle
+     *   2. Spoken Keymap Chords ("Shift A", "Control R", "Control Tab", "Alt Z", "Numpad 7")
+     *   3. Exact Numeric Transforms ("Scale X 5", "Rotate Y 45", "Grab Z -2", "Extrude 0.5")
+     *   4. Dynamic Real Blender Operator Search across ALL ~2,000+ bpy.ops operators!
+     */
+    public boolean tryExecuteUniversalCommand(String rawSpoken, boolean speakAck) {
         if (rawSpoken == null || rawSpoken.trim().isEmpty()) {
             return false;
         }
         String norm = normalizeSpokenText(rawSpoken);
-        Log.i(TAG, "Command parse: '" + rawSpoken + "' -> '" + norm + "'");
+        Log.i(TAG, "Universal command: '" + rawSpoken + "' -> '" + norm + "'");
 
-        // 1. Keyboard open/close
+        // 1. Overlay keyboard open/close
         if (norm.contains("open keyboard") || norm.contains("show keyboard")) {
             if (listener != null) listener.onToggleKeyboardRequested(true);
             ack("Keyboard opened", speakAck);
@@ -353,88 +372,42 @@ public final class BFVoiceController {
             return true;
         }
 
-        // 2. Direct Primitive Object Addition ("Add a cube", "Add sphere", "Add cylinder"...)
-        if (norm.contains("add") || norm.contains("create") || norm.contains("new ")) {
-            if (norm.contains("cube") || norm.contains("box")) {
-                BFBlenderBridge.sendAddPrimitive("CUBE");
-                ack("Added Cube", speakAck);
-                return true;
-            }
-            if (norm.contains("icosphere") || norm.contains("ico sphere")) {
-                BFBlenderBridge.sendAddPrimitive("ICOSPHERE");
-                ack("Added Icosphere", speakAck);
-                return true;
-            }
-            if (norm.contains("sphere") || norm.contains("ball")) {
-                BFBlenderBridge.sendAddPrimitive("SPHERE");
-                ack("Added Sphere", speakAck);
-                return true;
-            }
-            if (norm.contains("cylinder")) {
-                BFBlenderBridge.sendAddPrimitive("CYLINDER");
-                ack("Added Cylinder", speakAck);
-                return true;
-            }
-            if (norm.contains("plane") || norm.contains("floor") || norm.contains("ground")) {
-                BFBlenderBridge.sendAddPrimitive("PLANE");
-                ack("Added Plane", speakAck);
-                return true;
-            }
-            if (norm.contains("cone")) {
-                BFBlenderBridge.sendAddPrimitive("CONE");
-                ack("Added Cone", speakAck);
-                return true;
-            }
-            if (norm.contains("torus") || norm.contains("donut")) {
-                BFBlenderBridge.sendAddPrimitive("TORUS");
-                ack("Added Torus", speakAck);
-                return true;
-            }
-            if (norm.contains("circle")) {
-                BFBlenderBridge.sendAddPrimitive("CIRCLE");
-                ack("Added Circle", speakAck);
-                return true;
-            }
-            if (norm.contains("monkey") || norm.contains("suzanne")) {
-                BFBlenderBridge.sendAddPrimitive("MONKEY");
-                ack("Added Monkey", speakAck);
-                return true;
-            }
-            if (norm.contains("light") || norm.contains("lamp")) {
-                BFBlenderBridge.sendAddPrimitive("LIGHT");
-                ack("Added Light", speakAck);
-                return true;
-            }
-            if (norm.contains("camera")) {
-                BFBlenderBridge.sendAddPrimitive("CAMERA");
-                ack("Added Camera", speakAck);
-                return true;
-            }
-            if (norm.equals("add") || norm.contains("add menu")) {
-                BFKeyInjector.executeShortcut("A", false, true, false);
-                ack("Add Menu", speakAck);
+        // 2. Spoken Keymap Chords ("shift a", "control r", "ctrl shift z", "alt z", "control tab")
+        Matcher cm = SPOKEN_CHORD_PAT.matcher(norm);
+        if (cm.matches()) {
+            String mods = cm.group(1);
+            String key = cm.group(2).toUpperCase(Locale.US);
+            if ("DELETE".equals(key)) key = "DEL";
+            if ("ESCAPE".equals(key)) key = "ESC";
+            boolean ctrl = mods.contains("control") || mods.contains("ctrl");
+            boolean shift = mods.contains("shift");
+            boolean alt = mods.contains("alt");
+            BFBlenderBridge.clearStatus();
+            String lbl = BFKeyInjector.executeShortcut(key, ctrl, shift, alt);
+            if (!lbl.isEmpty()) {
+                ack(lbl, speakAck);
+                scheduleStatusPoll();
                 return true;
             }
         }
 
-        // 3. Reset Transforms ("Reset scale", "Reset rotation", "Reset location")
-        if (norm.contains("reset scale") || norm.contains("clear scale")) {
-            BFKeyInjector.executeShortcut("S", false, false, true);
-            ack("Reset Scale", speakAck);
-            return true;
-        }
-        if (norm.contains("reset rotation") || norm.contains("clear rotation")) {
-            BFKeyInjector.executeShortcut("R", false, false, true);
-            ack("Reset Rotation", speakAck);
-            return true;
-        }
-        if (norm.contains("reset location") || norm.contains("clear location") || norm.contains("reset position")) {
-            BFKeyInjector.executeShortcut("G", false, false, true);
-            ack("Reset Location", speakAck);
+        // 3. Spoken Numpad ("numpad 7", "control numpad 1", "numpad dot")
+        Matcher nm = SPOKEN_NUMPAD_PAT.matcher(norm);
+        if (nm.matches()) {
+            boolean ctrl = nm.group(1) != null;
+            String code = nm.group(2);
+            if ("dot".equals(code) || "point".equals(code)) code = ".";
+            else if ("slash".equals(code)) code = "/";
+            else if ("plus".equals(code)) code = "+";
+            else if ("minus".equals(code)) code = "-";
+            BFBlenderBridge.clearStatus();
+            BFKeyInjector.executeNumpad(code, ctrl, false, false, 0);
+            ack((ctrl ? "Ctrl+" : "") + "Numpad " + code, speakAck);
+            scheduleStatusPoll();
             return true;
         }
 
-        // 4. Exact Transforms (Scale / Rotate / Move / Grab / Extrude)
+        // 4. Exact Numeric Transforms (Scale / Rotate / Move / Grab / Extrude)
         if (startsOrContainsWord(norm, "scale") || startsOrContainsWord(norm, "resize")) {
             runTransform("S", "Scale", norm, speakAck);
             return true;
@@ -452,248 +425,38 @@ public final class BFVoiceController {
             return true;
         }
 
-        // 5. Undo / Redo / Save / Play
-        if (norm.contains("redo")) {
-            BFKeyInjector.executeShortcut("Z", true, true, false);
-            ack("Redo", speakAck);
-            return true;
-        }
-        if (norm.contains("undo")) {
-            BFKeyInjector.executeShortcut("Z", true, false, false);
-            ack("Undo", speakAck);
-            return true;
-        }
-        if (norm.contains("save")) {
-            BFKeyInjector.executeShortcut("S", true, false, false);
-            ack("Save", speakAck);
-            return true;
-        }
-        if (norm.equals("play") || norm.equals("pause") || norm.contains("play animation") || norm.contains("stop animation")) {
-            BFBlenderBridge.sendSimple("play_toggle");
-            ack("Play/Pause", speakAck);
-            return true;
-        }
-
-        // 6. Direct Shading Modes
-        if (norm.contains("wireframe")) {
-            BFBlenderBridge.sendShading("WIREFRAME");
-            ack("Wireframe", speakAck);
-            return true;
-        }
-        if (norm.contains("solid")) {
-            BFBlenderBridge.sendShading("SOLID");
-            ack("Solid Mode", speakAck);
-            return true;
-        }
-        if (norm.contains("material preview") || norm.contains("material mode")) {
-            BFBlenderBridge.sendShading("MATERIAL");
-            ack("Material Preview", speakAck);
-            return true;
-        }
-        if (norm.contains("rendered")) {
-            BFBlenderBridge.sendShading("RENDERED");
-            ack("Rendered Mode", speakAck);
-            return true;
-        }
-        if (norm.contains("x-ray") || norm.contains("xray") || norm.contains("x ray")) {
-            BFBlenderBridge.sendShading("XRAY");
-            ack("X-Ray", speakAck);
-            return true;
-        }
-        if (norm.contains("shading")) {
-            BFKeyInjector.executeShortcut("Z", false, false, false);
-            ack("Shading Pie", speakAck);
-            return true;
-        }
-
-        // 7. Modeling & Tool Shortcuts (Synced to Blender Toolbar!)
-        if (norm.contains("loop cut") || norm.contains("loop")) {
-            BFKeyInjector.executeShortcut("R", true, false, false);
-            ack("Loop Cut", speakAck);
-            return true;
-        }
-        if (norm.contains("bevel")) {
-            BFKeyInjector.executeShortcut("B", true, false, false);
-            ack("Bevel", speakAck);
-            return true;
-        }
-        if (norm.contains("inset")) {
-            BFKeyInjector.executeShortcut("I", false, false, false);
-            ack("Inset", speakAck);
-            return true;
-        }
-        if (norm.contains("knife")) {
-            BFKeyInjector.executeShortcut("K", false, false, false);
-            ack("Knife", speakAck);
-            return true;
-        }
-        if (norm.contains("select tool") || norm.contains("select box")) {
-            BFKeyInjector.executeShortcut("W", false, false, false);
-            ack("Select Tool", speakAck);
-            return true;
-        }
-        if (norm.contains("fill")) {
-            BFKeyInjector.executeShortcut("F", false, false, false);
-            ack("Fill Face", speakAck);
-            return true;
-        }
-        if (norm.contains("merge")) {
-            BFKeyInjector.executeShortcut("M", false, false, false);
-            ack("Merge", speakAck);
-            return true;
-        }
-        if (norm.contains("separate")) {
-            BFKeyInjector.executeShortcut("P", false, false, false);
-            ack("Separate", speakAck);
-            return true;
-        }
-        if (norm.contains("duplicate") || norm.contains("copy")) {
-            BFKeyInjector.executeShortcut("D", false, true, false);
-            ack("Duplicate", speakAck);
-            return true;
-        }
-        if (norm.contains("delete") || norm.contains("remove")) {
-            BFKeyInjector.executeShortcut("X", false, false, false);
-            ack("Delete", speakAck);
-            return true;
-        }
-        if (norm.contains("apply")) {
-            BFKeyInjector.executeShortcut("A", true, false, false);
-            ack("Apply Menu", speakAck);
-            return true;
-        }
-        if (norm.contains("join")) {
-            BFKeyInjector.executeShortcut("J", true, false, false);
-            ack("Join", speakAck);
-            return true;
-        }
-        if (norm.contains("unhide") || norm.contains("show all")) {
-            BFKeyInjector.executeShortcut("H", false, false, true);
-            ack("Unhide", speakAck);
-            return true;
-        }
-        if (norm.equals("hide") || norm.contains("hide selected")) {
-            BFKeyInjector.executeShortcut("H", false, false, false);
-            ack("Hide", speakAck);
-            return true;
-        }
-        if (norm.contains("snap")) {
-            BFKeyInjector.executeShortcut("S", false, true, false);
-            ack("Snap Menu", speakAck);
-            return true;
-        }
-
-        // 8. Modes & Selection
-        if (norm.contains("edit mode") || norm.contains("object mode") || norm.contains("toggle mode") || norm.equals("tab")) {
+        // 5. Direct single-word key commands ("tab", "escape", "cancel", "confirm", "enter", "f3", "f2")
+        if (norm.equals("tab")) {
             BFKeyInjector.executeShortcut("TAB", false, false, false);
-            ack("Toggle Mode", speakAck);
+            ack("Tab", speakAck);
             return true;
         }
-        if (norm.contains("vertex")) {
-            BFKeyInjector.executeShortcut("1", false, false, false);
-            ack("Vertex Mode", speakAck);
-            return true;
-        }
-        if (norm.contains("edge")) {
-            BFKeyInjector.executeShortcut("2", false, false, false);
-            ack("Edge Mode", speakAck);
-            return true;
-        }
-        if (norm.contains("face")) {
-            BFKeyInjector.executeShortcut("3", false, false, false);
-            ack("Face Mode", speakAck);
-            return true;
-        }
-        if (norm.contains("deselect") || norm.contains("select none")) {
-            BFKeyInjector.executeShortcut("A", false, false, true);
-            ack("Deselect All", speakAck);
-            return true;
-        }
-        if (norm.contains("select all")) {
-            BFKeyInjector.executeShortcut("A", false, false, false);
-            ack("Select All", speakAck);
-            return true;
-        }
-        if (norm.contains("invert")) {
-            BFKeyInjector.executeShortcut("I", true, false, false);
-            ack("Invert Selection", speakAck);
-            return true;
-        }
-
-        // 9. Camera & Numpad Views (100% cursor-independent via Bridge!)
-        if (norm.contains("top")) {
-            BFKeyInjector.executeNumpad("7", false, KeyEvent.KEYCODE_NUMPAD_7);
-            ack("Top View", speakAck);
-            return true;
-        }
-        if (norm.contains("front")) {
-            BFKeyInjector.executeNumpad("1", false, KeyEvent.KEYCODE_NUMPAD_1);
-            ack("Front View", speakAck);
-            return true;
-        }
-        if (norm.contains("right") || norm.contains("side")) {
-            BFKeyInjector.executeNumpad("3", false, KeyEvent.KEYCODE_NUMPAD_3);
-            ack("Right View", speakAck);
-            return true;
-        }
-        if (norm.contains("camera")) {
-            BFKeyInjector.executeNumpad("0", false, KeyEvent.KEYCODE_NUMPAD_0);
-            ack("Camera View", speakAck);
-            return true;
-        }
-        if (norm.contains("focus") || norm.contains("aim") || norm.contains("frame")) {
-            BFKeyInjector.executeNumpad(".", false, KeyEvent.KEYCODE_NUMPAD_DOT);
-            ack("Focus Selected", speakAck);
-            return true;
-        }
-        if (norm.contains("isolate") || norm.contains("local view")) {
-            BFKeyInjector.executeNumpad("/", false, KeyEvent.KEYCODE_NUMPAD_DIVIDE);
-            ack("Isolate", speakAck);
-            return true;
-        }
-        if (norm.contains("ortho") || norm.contains("perspective")) {
-            BFKeyInjector.executeNumpad("5", false, KeyEvent.KEYCODE_NUMPAD_5);
-            ack("Toggle Ortho", speakAck);
-            return true;
-        }
-        if (norm.contains("zoom in")) {
-            BFKeyInjector.executeNumpad("+", false, KeyEvent.KEYCODE_NUMPAD_ADD);
-            ack("Zoom In", speakAck);
-            return true;
-        }
-        if (norm.contains("zoom out")) {
-            BFKeyInjector.executeNumpad("-", false, KeyEvent.KEYCODE_NUMPAD_SUBTRACT);
-            ack("Zoom Out", speakAck);
-            return true;
-        }
-
-        // 10. System / UI
-        if (norm.contains("search")) {
-            BFKeyInjector.executeShortcut("F3", false, false, false);
-            ack("Search", speakAck);
-            return true;
-        }
-        if (norm.contains("sidebar")) {
-            BFKeyInjector.executeShortcut("N", false, false, false);
-            ack("Sidebar", speakAck);
-            return true;
-        }
-        if (norm.contains("toolbar")) {
-            BFKeyInjector.executeShortcut("T", false, false, false);
-            ack("Toolbar", speakAck);
-            return true;
-        }
-        if (norm.contains("confirm") || norm.equals("ok") || norm.equals("enter") || norm.equals("done")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_ENTER);
+        if (norm.equals("confirm") || norm.equals("enter") || norm.equals("ok") || norm.equals("done")) {
+            BFKeyInjector.sendKey(android.view.KeyEvent.KEYCODE_ENTER);
             ack("Confirm", speakAck);
             return true;
         }
-        if (norm.contains("cancel") || norm.contains("escape")) {
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_ESCAPE);
+        if (norm.equals("cancel") || norm.equals("escape")) {
+            BFKeyInjector.sendKey(android.view.KeyEvent.KEYCODE_ESCAPE);
             ack("Cancel", speakAck);
             return true;
         }
+        if (norm.matches("^f(?:1[0-2]|[1-9])$")) {
+            BFKeyInjector.executeShortcut(norm.toUpperCase(Locale.US), false, false, false);
+            ack(norm.toUpperCase(Locale.US), speakAck);
+            return true;
+        }
 
+        // 6. Universal REAL Blender ~2,000+ Operator Index in bf_native_bridge.py!
+        if (BFBlenderBridge.isReady()) {
+            BFBlenderBridge.clearStatus();
+            BFBlenderBridge.sendNaturalCommand(norm);
+            notifyState(continuousActive, "→ " + rawSpoken);
+            scheduleStatusPoll();
+            return true;
+        }
+
+        notifyState(continuousActive, "Bridge loading: " + rawSpoken);
         return false;
     }
 
@@ -723,7 +486,6 @@ public final class BFVoiceController {
             }
         }
 
-        // No number spoken (e.g. just "Scale", "Move", "Rotate") -> activate Blender toolbar tool cleanly!
         BFKeyInjector.executeShortcut(key, false, false, false);
         ack(label + " Tool", speakAck);
     }
