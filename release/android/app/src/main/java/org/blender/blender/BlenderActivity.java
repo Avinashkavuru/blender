@@ -441,6 +441,15 @@ public class BlenderActivity extends SDLActivity {
     }
 
     @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        /* [BF_VOICE_ACTIVITY_RESULT_V9] Handle fallback voice dialog results */
+        if (bfOverlay != null && bfOverlay.onActivityResult(requestCode, resultCode, data)) {
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    @Override
     protected void onDestroy() {
         if (bfOverlay != null) {
             bfOverlay.destroy();
