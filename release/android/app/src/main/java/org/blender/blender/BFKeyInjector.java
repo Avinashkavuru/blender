@@ -13,21 +13,20 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * V12 Hybrid Dispatcher:
- *   - Routes Blender shortcuts & exact multi-letter transforms (SX9, SZ5, RZ45, GZ-2)
- *     directly through BFBlenderBridge (zero cursor bugs, zero modal traps, full tool sync!).
- *   - Smart handwriting OCR sanitizer fixes SXS->SX5, 5X5->SX5, SXD->SX0, SZI->SZ1 automatically!
- *   - Keeps direct SDL key/text injection for TXT mode (Preferences Search, F3, Rename) & fallback.
+ * V13 Real Universal Blender Keymap & Clean SDL3 Text Injector:
+ *   - Routes ALL single-key & F1-F12 & symbol shortcuts + modifiers through REAL Blender Keymaps!
+ *   - Routes exact transforms (SX5, SY10, RZ45, GZ-2) cleanly through Blender Python.
+ *   - Clean pure-UTF8 text injection (NO duplicate scancode + commitText bug!) and clean
+ *     SDL backspace (\b + KEYCODE_DEL) for Preferences Search, File Browser, Outliner, F3, Rename!
  */
 public final class BFKeyInjector {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
-    // Parses exact multi-letter numeric transforms: e.g. SX9, SZ5, SY-1.5, RZ45, GX2, S0.5, E2
     private static final Pattern EXACT_TRANSFORM_PAT =
         Pattern.compile("^([GRSE])([XYZ]?)([-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+))$");
 
-    // Single-letter shortcut (A-Z, 0-9)
-    private static final Pattern SINGLE_KEY_PAT = Pattern.compile("^[A-Z0-9]$");
+    private static final Pattern SINGLE_OR_FKEY_PAT =
+        Pattern.compile("^(?:[A-Z0-9]|F(?:1[0-2]|[1-9])|[./,;`~\\[\\]+\\-])$");
 
     public static final class ParsedTransform {
         public final String op;
@@ -47,12 +46,14 @@ public final class BFKeyInjector {
         final int keyCode;
         final boolean down;
         final String commitText;
+        final boolean unicharBackspace;
         final long delayMs;
 
         Step(int keyCode, boolean down, long delayMs) {
             this.keyCode = keyCode;
             this.down = down;
             this.commitText = null;
+            this.unicharBackspace = false;
             this.delayMs = delayMs;
         }
 
@@ -60,17 +61,25 @@ public final class BFKeyInjector {
             this.keyCode = 0;
             this.down = false;
             this.commitText = commitText;
+            this.unicharBackspace = false;
+            this.delayMs = delayMs;
+        }
+
+        static Step backspace(long delayMs) {
+            return new Step(true, delayMs);
+        }
+
+        private Step(boolean unicharBackspace, long delayMs) {
+            this.keyCode = 0;
+            this.down = false;
+            this.commitText = null;
+            this.unicharBackspace = unicharBackspace;
             this.delayMs = delayMs;
         }
     }
 
     private BFKeyInjector() {}
 
-    /**
-     * Normalizes common handwriting OCR ambiguities in Blender CMD shortcuts:
-     *   "SXS" -> "SX5", "5x5" -> "SX5", "5Z10" -> "SZ10", "SZS" -> "SZ5",
-     *   "SXO"/"SXD" -> "SX0", "RZg0" -> "RZ90", "S X 9" -> "SX9".
-     */
     public static String sanitizeCmdCandidate(String raw) {
         if (raw == null) return "";
         String s = raw.trim().replaceAll("\\s+", "");
@@ -81,18 +90,15 @@ public final class BFKeyInjector {
             return u;
         }
 
-        // Fix first char '5' -> 'S' when followed by X/Y/Z or digits (e.g. 5X5 -> SX5)
         if (u.charAt(0) == '5' && u.length() >= 2 &&
             (u.charAt(1) == 'X' || u.charAt(1) == 'Y' || u.charAt(1) == 'Z')) {
             u = "S" + u.substring(1);
         }
-        // Fix first char '6' -> 'G' when followed by X/Y/Z (e.g. 6Z5 -> GZ5)
         if (u.charAt(0) == '6' && u.length() >= 2 &&
             (u.charAt(1) == 'X' || u.charAt(1) == 'Y' || u.charAt(1) == 'Z')) {
             u = "G" + u.substring(1);
         }
 
-        // If starts with G/R/S/E, normalize trailing OCR-confused digits after optional X/Y/Z
         char op = u.charAt(0);
         if (op == 'G' || op == 'R' || op == 'S' || op == 'E') {
             int idx = 1;
@@ -152,15 +158,11 @@ public final class BFKeyInjector {
         }
     }
 
-    public static boolean isSingleKey(String raw) {
+    public static boolean isSingleOrFuncKey(String raw) {
         String norm = sanitizeCmdCandidate(raw);
-        return SINGLE_KEY_PAT.matcher(norm).matches();
+        return SINGLE_OR_FKEY_PAT.matcher(norm).matches();
     }
 
-    /**
-     * Executes an exact transform via Blender Python bridge (zero drift, tool-synced, undo-safe!),
-     * with automatic SDL key fallback if bridge isn't ready yet.
-     */
     public static boolean executeTransform(String op, String axis, double value) {
         if (BFBlenderBridge.isReady() && BFBlenderBridge.sendTransform(op, axis, value)) {
             return true;
@@ -168,15 +170,10 @@ public final class BFKeyInjector {
         String numStr = (value == Math.floor(value) && !Double.isInfinite(value))
             ? Long.toString((long) value)
             : Double.toString(value);
-        String seq = op + (axis != null ? axis : "") + numStr;
-        sendRawKeySequence(seq, false, false, false, true);
+        sendRawKeySequence(op + (axis != null ? axis : "") + numStr, true);
         return true;
     }
 
-    /**
-     * Executes a single shortcut via Blender Python bridge (cursor-independent + tool-synced!),
-     * with SDL fallback when bridge isn't ready.
-     */
     public static String executeShortcut(String key, boolean ctrl, boolean shift, boolean alt) {
         if (key == null || key.trim().isEmpty()) return "";
         String k = key.trim().toUpperCase(Locale.US);
@@ -191,11 +188,11 @@ public final class BFKeyInjector {
         return "";
     }
 
-    public static void executeNumpad(String code, boolean ctrl, int fallbackKeyCode) {
-        if (BFBlenderBridge.isReady() && BFBlenderBridge.sendNumpad(code, ctrl)) {
+    public static void executeNumpad(String code, boolean ctrl, boolean shift, boolean alt, int fallbackKeyCode) {
+        if (BFBlenderBridge.isReady() && BFBlenderBridge.sendNumpad(code, ctrl, shift, alt)) {
             return;
         }
-        sendChord(fallbackKeyCode, ctrl, false, false);
+        sendChord(fallbackKeyCode, ctrl, shift, alt);
     }
 
     public static void sendChord(int keyCode, boolean ctrl, boolean shift, boolean alt) {
@@ -204,14 +201,14 @@ public final class BFKeyInjector {
         }
         List<Step> steps = new ArrayList<>();
         long t = 0;
-        if (ctrl)  { steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, true, t));  t += 22; }
-        if (shift) { steps.add(new Step(KeyEvent.KEYCODE_SHIFT_LEFT, true, t)); t += 22; }
-        if (alt)   { steps.add(new Step(KeyEvent.KEYCODE_ALT_LEFT, true, t));   t += 22; }
+        if (ctrl)  { steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, true, t));  t += 20; }
+        if (shift) { steps.add(new Step(KeyEvent.KEYCODE_SHIFT_LEFT, true, t)); t += 20; }
+        if (alt)   { steps.add(new Step(KeyEvent.KEYCODE_ALT_LEFT, true, t));   t += 20; }
 
         steps.add(new Step(keyCode, true, t));
-        t += 30;
+        t += 28;
         steps.add(new Step(keyCode, false, t));
-        t += 20;
+        t += 18;
 
         if (alt)   { steps.add(new Step(KeyEvent.KEYCODE_ALT_LEFT, false, t));   t += 16; }
         if (shift) { steps.add(new Step(KeyEvent.KEYCODE_SHIFT_LEFT, false, t)); t += 16; }
@@ -224,6 +221,9 @@ public final class BFKeyInjector {
         sendChord(keyCode, false, false, false);
     }
 
+    /**
+     * Clean SDL3 backspace that works reliably inside ALL Blender search & text fields!
+     */
     public static void sendBackspace(int count) {
         if (SDLActivity.mBrokenLibraries || count <= 0) {
             return;
@@ -232,10 +232,8 @@ public final class BFKeyInjector {
         List<Step> steps = new ArrayList<>();
         long t = 0;
         for (int i = 0; i < safeCount; i++) {
-            steps.add(new Step(KeyEvent.KEYCODE_DEL, true, t));
-            t += 18;
-            steps.add(new Step(KeyEvent.KEYCODE_DEL, false, t));
-            t += 20;
+            steps.add(Step.backspace(t));
+            t += 24;
         }
         scheduleSteps(steps);
     }
@@ -246,16 +244,15 @@ public final class BFKeyInjector {
         }
         List<Step> steps = new ArrayList<>();
         long t = 0;
-        steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, true, t));  t += 20;
+        steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, true, t));  t += 22;
         steps.add(new Step(KeyEvent.KEYCODE_A, true, t));          t += 26;
-        steps.add(new Step(KeyEvent.KEYCODE_A, false, t));         t += 20;
-        steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, false, t)); t += 26;
-        steps.add(new Step(KeyEvent.KEYCODE_DEL, true, t));        t += 26;
-        steps.add(new Step(KeyEvent.KEYCODE_DEL, false, t));
+        steps.add(new Step(KeyEvent.KEYCODE_A, false, t));         t += 22;
+        steps.add(new Step(KeyEvent.KEYCODE_CTRL_LEFT, false, t)); t += 28;
+        steps.add(Step.backspace(t));
         scheduleSteps(steps);
     }
 
-    private static void sendRawKeySequence(String upper, boolean ctrl, boolean shift, boolean alt, boolean autoEnter) {
+    private static void sendRawKeySequence(String upper, boolean autoEnter) {
         if (SDLActivity.mBrokenLibraries || upper == null || upper.isEmpty()) return;
         List<Step> steps = new ArrayList<>();
         long t = 0;
@@ -299,12 +296,10 @@ public final class BFKeyInjector {
         long t = 0;
         int safeDel = Math.min(Math.max(0, deleteCount), 40);
         for (int i = 0; i < safeDel; i++) {
-            steps.add(new Step(KeyEvent.KEYCODE_DEL, true, t));
-            t += 16;
-            steps.add(new Step(KeyEvent.KEYCODE_DEL, false, t));
-            t += 18;
+            steps.add(Step.backspace(t));
+            t += 22;
         }
-        t += 26;
+        t += 40;
         steps.add(new Step(newText, t));
         scheduleSteps(steps);
     }
@@ -316,7 +311,9 @@ public final class BFKeyInjector {
                     return;
                 }
                 try {
-                    if (s.commitText != null) {
+                    if (s.unicharBackspace) {
+                        SDLActivity.bfSendBackspace();
+                    } else if (s.commitText != null) {
                         SDLActivity.bfCommitText(s.commitText);
                     } else if (s.down) {
                         SDLActivity.onNativeKeyDown(s.keyCode);
@@ -331,9 +328,16 @@ public final class BFKeyInjector {
 
     public static int nameToKeyCode(String name) {
         if ("TAB".equals(name)) return KeyEvent.KEYCODE_TAB;
-        if ("F3".equals(name)) return KeyEvent.KEYCODE_F3;
         if ("ESC".equals(name)) return KeyEvent.KEYCODE_ESCAPE;
         if ("ENTER".equals(name)) return KeyEvent.KEYCODE_ENTER;
+        if ("HOME".equals(name)) return KeyEvent.KEYCODE_MOVE_HOME;
+        if ("DEL".equals(name)) return KeyEvent.KEYCODE_FORWARD_DEL;
+        if (name.startsWith("F") && name.length() <= 3) {
+            try {
+                int fn = Integer.parseInt(name.substring(1));
+                if (fn >= 1 && fn <= 12) return KeyEvent.KEYCODE_F1 + (fn - 1);
+            } catch (NumberFormatException ignored) {}
+        }
         if (name.length() == 1) return charToKeyCode(name.charAt(0));
         return KeyEvent.KEYCODE_UNKNOWN;
     }
@@ -348,6 +352,11 @@ public final class BFKeyInjector {
             case '+': return KeyEvent.KEYCODE_EQUALS;
             case '/': return KeyEvent.KEYCODE_SLASH;
             case ',': return KeyEvent.KEYCODE_COMMA;
+            case ';': return KeyEvent.KEYCODE_SEMICOLON;
+            case '[': return KeyEvent.KEYCODE_LEFT_BRACKET;
+            case ']': return KeyEvent.KEYCODE_RIGHT_BRACKET;
+            case '`':
+            case '~': return KeyEvent.KEYCODE_GRAVE;
             case ' ': return KeyEvent.KEYCODE_SPACE;
             case '\n': return KeyEvent.KEYCODE_ENTER;
             default: return KeyEvent.KEYCODE_UNKNOWN;
