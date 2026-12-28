@@ -1,6 +1,8 @@
 package org.blender.blender;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -21,6 +23,7 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.RelativeLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.google.mlkit.common.MlKitException;
@@ -38,6 +41,9 @@ import com.google.mlkit.vision.digitalink.WritingArea;
 
 import org.libsdl.app.SDLActivity;
 
+import org.json.JSONArray;
+
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -58,6 +64,8 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private static final String KEY_PAD_HEIGHT_PX = "pad_height_px";
     private static final String KEY_KEYS_X = "keys_btn_x";
     private static final String KEY_KEYS_Y = "keys_btn_y";
+    private static final String KEY_CLIP_HISTORY = "clip_history_json";
+    private static final int MAX_CLIP_HISTORY = 15;
 
     private static final long CMD_RECOGNIZE_DELAY_MS = 1250L;
     private static final long TXT_RECOGNIZE_DELAY_MS = 1550L;
@@ -81,6 +89,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private LinearLayout candidateStrip;
     private TextView statusTextView;
     private TextView dockToggleBtn;
+    private TextView clipToggleBtn;
     private TextView padMicBtn;
 
     private TextView modCtrlBtn;
@@ -90,6 +99,9 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private FrameLayout contentHost;
     private BFInkCanvasView inkCanvas;
     private LinearLayout numpadPane;
+    private LinearLayout clipboardPane;
+    private TextView clipHeaderLabel;
+    private LinearLayout clipListContainer;
 
     private TextView numToggleBtn;
     private TextView spaceBarBtn;
@@ -100,6 +112,8 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private boolean dockedAtTop = false;
     private boolean autoOpenedForTextInput = false;
     private boolean showingNumpad = false;
+    private boolean showingClipboard = false;
+    private final List<String> clipHistory = new ArrayList<>();
     private boolean textInputMode = false;
     private boolean modCtrl = false;
     private boolean modShift = false;
@@ -135,6 +149,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
         buildTopLeftKeysButton(rootLayout);
         buildFloatingHudPill(rootLayout);
+        loadClipHistory();
         buildPadPanel(rootLayout);
         SDLActivity.bfTextInputHook = this;
         initMlKitDigitalInk();
@@ -430,6 +445,11 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         dockToggleBtn = makeBtn("⬆", "#253042", "#93C5FD", 12, 15, v -> toggleDockPosition());
+        clipToggleBtn = makeBtn("CLIP", "#233042", "#FDE68A", 10, 13, v -> toggleClipboardPane());
+        clipToggleBtn.setOnLongClickListener(v -> {
+            quickPasteAndRunLatest();
+            return true;
+        });
         padMicBtn = makeBtn("MIC", "#233042", "#FFFFFF", 10, 13, v -> voiceController.toggleListening());
         padMicBtn.setOnLongClickListener(v -> {
             voiceController.toggleSpeakEnabled();
@@ -440,11 +460,12 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             setPadVisible(false);
         });
 
-        addFixed(topBar, modeToggleBtn, dp(52), dp(31), dp(6));
+        addFixed(topBar, modeToggleBtn, dp(50), dp(31), dp(5));
         topBar.addView(centerSlot, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        addFixed(topBar, dockToggleBtn, dp(40), dp(31), dp(4));
-        addFixed(topBar, padMicBtn, dp(54), dp(31), dp(4));
-        addFixed(topBar, hideBtn, dp(40), dp(31), 0);
+        addFixed(topBar, dockToggleBtn, dp(36), dp(31), dp(4));
+        addFixed(topBar, clipToggleBtn, dp(48), dp(31), dp(4));
+        addFixed(topBar, padMicBtn, dp(50), dp(31), dp(4));
+        addFixed(topBar, hideBtn, dp(36), dp(31), 0);
         padContainer.addView(topBar, topBarLp);
 
         // --- 3. MIDDLE BODY: CRISP UNCLIPPED LEFT MODIFIERS + SPACIOUS BORDERED CANVAS / NUMPAD ---
@@ -498,11 +519,15 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
         buildInkCanvas();
         buildNumpadPane();
+        buildClipboardPane();
         contentHost.addView(inkCanvas, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         contentHost.addView(numpadPane, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        contentHost.addView(clipboardPane, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         numpadPane.setVisibility(View.GONE);
+        clipboardPane.setVisibility(View.GONE);
 
         padContainer.addView(body, bodyLp);
 
@@ -637,6 +662,283 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         }
     }
 
+
+    private void loadClipHistory() {
+        clipHistory.clear();
+        String raw = prefs.getString(KEY_CLIP_HISTORY, "");
+        if (raw == null || raw.isEmpty()) return;
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length() && i < MAX_CLIP_HISTORY; i++) {
+                String item = arr.optString(i, "").trim();
+                if (!item.isEmpty() && !clipHistory.contains(item)) {
+                    clipHistory.add(item);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void saveClipHistory() {
+        try {
+            JSONArray arr = new JSONArray();
+            for (int i = 0; i < clipHistory.size() && i < MAX_CLIP_HISTORY; i++) {
+                arr.put(clipHistory.get(i));
+            }
+            prefs.edit().putString(KEY_CLIP_HISTORY, arr.toString()).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private String readAndroidSystemClipboard() {
+        try {
+            ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()) {
+                ClipData clip = cm.getPrimaryClip();
+                if (clip != null && clip.getItemCount() > 0) {
+                    CharSequence cs = clip.getItemAt(0).coerceToText(activity);
+                    if (cs != null) {
+                        String text = cs.toString().trim();
+                        if (!text.isEmpty()) {
+                            return text;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Clipboard read skipped", t);
+        }
+        return null;
+    }
+
+    private void syncSystemClipboard() {
+        String latest = readAndroidSystemClipboard();
+        if (latest != null && !latest.isEmpty()) {
+            clipHistory.remove(latest);
+            clipHistory.add(0, latest);
+            while (clipHistory.size() > MAX_CLIP_HISTORY) {
+                clipHistory.remove(clipHistory.size() - 1);
+            }
+            saveClipHistory();
+        }
+    }
+
+    private void buildClipboardPane() {
+        clipboardPane = new LinearLayout(activity);
+        clipboardPane.setOrientation(LinearLayout.VERTICAL);
+        clipboardPane.setBackground(roundedBg("#161D2B", 9, "#38BDF8"));
+        clipboardPane.setPadding(dp(6), dp(5), dp(6), dp(5));
+
+        LinearLayout header = new LinearLayout(activity);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(28));
+        hLp.bottomMargin = dp(4);
+
+        clipHeaderLabel = new TextView(activity);
+        clipHeaderLabel.setText("Clipboard — Tap item or press ↵ to Run");
+        clipHeaderLabel.setTextColor(Color.parseColor("#93C5FD"));
+        clipHeaderLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        clipHeaderLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        clipHeaderLabel.setIncludeFontPadding(false);
+        clipHeaderLabel.setSingleLine(true);
+        header.addView(clipHeaderLabel, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView runTopBtn = makeBtn("RUN", "#15803D", "#FFFFFF", 10, 12, v -> runTopClipboardItem());
+        TextView refreshBtn = makeBtn("↻", "#1E3A5F", "#93C5FD", 12, 15, v -> {
+            syncSystemClipboard();
+            refreshClipboardList();
+            flashFeedback("Clipboard refreshed", BFVoiceController.STATUS_INFO);
+        });
+        TextView clearClipBtn = makeBtn("CLR", "#5C2626", "#FECACA", 10, 12, v -> {
+            clipHistory.clear();
+            saveClipHistory();
+            refreshClipboardList();
+            flashFeedback("History cleared", BFVoiceController.STATUS_INFO);
+        });
+
+        addFixed(header, runTopBtn, dp(48), dp(26), dp(4));
+        addFixed(header, refreshBtn, dp(34), dp(26), dp(4));
+        addFixed(header, clearClipBtn, dp(44), dp(26), 0);
+        clipboardPane.addView(header, hLp);
+
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setVerticalScrollBarEnabled(true);
+        scroll.setFocusable(false);
+
+        clipListContainer = new LinearLayout(activity);
+        clipListContainer.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(clipListContainer, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        clipboardPane.addView(scroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+    }
+
+    private void refreshClipboardList() {
+        if (clipListContainer == null) return;
+        clipListContainer.removeAllViews();
+
+        if (clipHeaderLabel != null) {
+            clipHeaderLabel.setText(textInputMode
+                ? "Clipboard (TXT Mode) — Tap to Paste in Search"
+                : "Clipboard (CMD Mode) — Tap or press ↵ to Run");
+        }
+
+        if (clipHistory.isEmpty()) {
+            TextView empty = new TextView(activity);
+            empty.setText("Copy any command (e.g. 'Add cube then size 4 by 2 by 0.2') from chat/notes, then tap ↻");
+            empty.setTextColor(Color.parseColor("#94A3B8"));
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(dp(8), dp(18), dp(8), dp(18));
+            clipListContainer.addView(empty);
+            return;
+        }
+
+        final String topItem = clipHistory.get(0);
+        String[] rawLines = topItem.split("[\\r\\n]+");
+        List<String> validLines = new ArrayList<>();
+        for (String rl : rawLines) {
+            String t = rl.trim();
+            if (!t.isEmpty() && !t.startsWith("#") && !t.startsWith("//")) {
+                validLines.add(t);
+            }
+        }
+
+        if (!textInputMode && validLines.size() > 1) {
+            TextView runAllBtn = makeBtn(
+                "▶ RUN ALL (" + validLines.size() + " commands)",
+                "#15803D", "#FFFFFF", 11, 14,
+                v -> executeClipboardItem(topItem));
+            LinearLayout.LayoutParams raLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+            raLp.bottomMargin = dp(5);
+            clipListContainer.addView(runAllBtn, raLp);
+
+            for (int i = 0; i < validLines.size(); i++) {
+                final String lineCmd = validLines.get(i);
+                addClipCard((i + 1) + ". " + lineCmd, lineCmd, "#1E293B", "#38BDF8");
+            }
+        }
+
+        int startIdx = (!textInputMode && validLines.size() > 1) ? 1 : 0;
+        for (int i = startIdx; i < clipHistory.size(); i++) {
+            final String item = clipHistory.get(i);
+            String preview = item.replace("\r", " ").replace("\n", " ↵ ");
+            if (preview.length() > 78) {
+                preview = preview.substring(0, 75) + "...";
+            }
+            String bg = (i == 0) ? "#1E3A5F" : "#1F2636";
+            String stroke = (i == 0) ? "#38BDF8" : "#475569";
+            String prefix = (i == 0) ? "★ " : "";
+            addClipCard(prefix + preview, item, bg, stroke);
+        }
+    }
+
+    private void addClipCard(String displayLabel, final String payload, String bgHex, String strokeHex) {
+        TextView card = new TextView(activity);
+        card.setText(displayLabel);
+        card.setTextColor(Color.parseColor("#F8FAFC"));
+        card.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        card.setTypeface(Typeface.DEFAULT_BOLD);
+        card.setIncludeFontPadding(false);
+        card.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        card.setPadding(dp(10), dp(7), dp(10), dp(7));
+        card.setMaxLines(2);
+        card.setFocusable(false);
+        card.setFocusableInTouchMode(false);
+        card.setBackground(roundedBg(bgHex, 7, strokeHex));
+        card.setOnClickListener(v -> executeClipboardItem(payload));
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(4);
+        clipListContainer.addView(card, lp);
+    }
+
+    private void toggleClipboardPane() {
+        if (showingClipboard) {
+            showClipboardPane(false);
+        } else {
+            syncSystemClipboard();
+            showClipboardPane(true);
+            refreshClipboardList();
+        }
+    }
+
+    private void showClipboardPane(boolean show) {
+        showingClipboard = show;
+        if (show) {
+            showingNumpad = false;
+            inkCanvas.setVisibility(View.GONE);
+            numpadPane.setVisibility(View.GONE);
+            clipboardPane.setVisibility(View.VISIBLE);
+            clipToggleBtn.setBackground(roundedBg("#B45309", 7, "#FDE68A"));
+            numToggleBtn.setText("123");
+            numToggleBtn.setBackground(roundedBg("#253042", 7, "#60A5FA"));
+        } else {
+            clipboardPane.setVisibility(View.GONE);
+            inkCanvas.setVisibility(showingNumpad ? View.GONE : View.VISIBLE);
+            numpadPane.setVisibility(showingNumpad ? View.VISIBLE : View.GONE);
+            clipToggleBtn.setBackground(roundedBg("#233042", 7, "#475569"));
+        }
+    }
+
+    private void runTopClipboardItem() {
+        syncSystemClipboard();
+        if (clipHistory.isEmpty()) {
+            flashFeedback("Clipboard is empty", BFVoiceController.STATUS_ERR);
+            return;
+        }
+        refreshClipboardList();
+        executeClipboardItem(clipHistory.get(0));
+    }
+
+    private void quickPasteAndRunLatest() {
+        syncSystemClipboard();
+        if (clipHistory.isEmpty()) {
+            flashFeedback("Clipboard is empty", BFVoiceController.STATUS_ERR);
+            return;
+        }
+        executeClipboardItem(clipHistory.get(0));
+    }
+
+    private void executeClipboardItem(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            flashFeedback("Empty clipboard item", BFVoiceController.STATUS_ERR);
+            return;
+        }
+        String trimmed = raw.trim();
+
+        if (textInputMode) {
+            String singleLine = trimmed.replace("\r", " ").replace("\n", " ");
+            BFKeyInjector.sendText(singleLine);
+            currentWordBuffer = currentWordBuffer + singleLine;
+            lastCommittedChunk = singleLine;
+            lastCommittedChunkLen = singleLine.length();
+            flashFeedback("Pasted: " + singleLine, BFVoiceController.STATUS_OK);
+            return;
+        }
+
+        if (trimmed.contains("\n") || trimmed.contains("\r")) {
+            voiceController.executeCommandText(trimmed, false);
+            return;
+        }
+
+        String cleanLine = trimmed.replaceFirst("^(?:\\d+[.)]\\s+|[-*•]\\s+)", "").trim();
+        if (cleanLine.isEmpty()) return;
+
+        if (BFKeyInjector.parseExactTransform(cleanLine) != null || BFKeyInjector.isSingleOrFuncKey(cleanLine)) {
+            dispatchRecognized(cleanLine, false);
+            return;
+        }
+
+        voiceController.executeCommandText(cleanLine, false);
+    }
+
     private void toggleDockPosition() {
         dockedAtTop = !dockedAtTop;
         RelativeLayout.LayoutParams lp = (RelativeLayout.LayoutParams) padContainer.getLayoutParams();
@@ -678,6 +980,10 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     }
 
     private void handleEnterPressed() {
+        if (showingClipboard) {
+            runTopClipboardItem();
+            return;
+        }
         if (inkCanvas.hasStrokes() && pendingInk != null) {
             cancelPendingRecognize();
             recognizeNow(pendingInk, pendingInkGen, false, true);
@@ -975,9 +1281,19 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             spaceBarBtn.setText("SEND");
             if (showToast) flashStatus("CMD Mode");
         }
+        if (showingClipboard) {
+            refreshClipboardList();
+        }
     }
 
     private void showTab(boolean numpad) {
+        showingClipboard = false;
+        if (clipboardPane != null) {
+            clipboardPane.setVisibility(View.GONE);
+        }
+        if (clipToggleBtn != null) {
+            clipToggleBtn.setBackground(roundedBg("#233042", 7, "#475569"));
+        }
         showingNumpad = numpad;
         inkCanvas.setVisibility(numpad ? View.GONE : View.VISIBLE);
         numpadPane.setVisibility(numpad ? View.VISIBLE : View.GONE);
@@ -1005,6 +1321,10 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         padContainer.setVisibility(visible ? View.VISIBLE : View.GONE);
         floatingKeysBtn.setVisibility(visible ? View.GONE : View.VISIBLE);
         if (visible) {
+            syncSystemClipboard();
+            if (showingClipboard) {
+                refreshClipboardList();
+            }
             if (hudPill != null) {
                 hudPill.setVisibility(View.GONE);
             }
