@@ -949,6 +949,10 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                 }
                 break;
             case COMMAND_TEXTEDIT_HIDE:
+                if (bfTextInputHook != null) {
+                    bfTextInputHook.onHideTextInput();
+                    onNativeScreenKeyboardHidden();
+                }
                 if (mTextEdit != null) {
                     // Note: On some devices setting view to GONE creates a flicker in landscape.
                     // Setting the View's sizes to 0 is similar to GONE but without the flicker.
@@ -1392,6 +1396,13 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         return mLayout;
     }
 
+    /* [BF_TEXT_HOOK_V9] Auto-switch ML Kit keyboard to TXT mode when Blender focuses text inputs */
+    public interface BFTextInputHook {
+        boolean onShowTextInput();
+        void onHideTextInput();
+    }
+    public static BFTextInputHook bfTextInputHook = null;
+
     public static void bfCommitText(String text) {
         if (text == null || text.isEmpty() || mBrokenLibraries) {
             return;
@@ -1463,6 +1474,13 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
      * This method is called by SDL using JNI.
      */
     public static boolean showTextInput(int input_type, int x, int y, int w, int h) {
+        if (bfTextInputHook != null) {
+            return mSingleton.commandHandler.post(() -> {
+                if (bfTextInputHook != null && bfTextInputHook.onShowTextInput()) {
+                    onNativeScreenKeyboardShown();
+                }
+            });
+        }
         // Transfer the task to the main thread as a Runnable
         return mSingleton.commandHandler.post(new ShowTextInputTask(input_type, x, y, w, h));
     }
