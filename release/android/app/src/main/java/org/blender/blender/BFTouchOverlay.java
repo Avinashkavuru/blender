@@ -68,6 +68,8 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private static final String KEY_PAD_HEIGHT_PX = "pad_height_px";
     private static final String KEY_KEYS_X = "keys_btn_x";
     private static final String KEY_KEYS_Y = "keys_btn_y";
+    private static final String KEY_STEPS_X = "steps_popup_x";
+    private static final String KEY_STEPS_Y = "steps_popup_y";
     private static final String KEY_CLIP_HISTORY = "clip_history_json";
     private static final int MAX_CLIP_HISTORY = 15;
 
@@ -190,6 +192,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         buildFloatingHudPill(rootLayout);
         loadClipHistory();
         buildPadPanel(rootLayout);
+        buildFloatingStepsPopup(rootLayout);
         SDLActivity.bfTextInputHook = this;
         initMlKitDigitalInk();
         handler.postDelayed(pollStepAcksTask, 500L);
@@ -461,7 +464,10 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             ViewGroup.LayoutParams.MATCH_PARENT, dp(32));
         topBarLp.bottomMargin = dp(4);
 
-        modeToggleBtn = makeBtn("CMD", "#2E523A", "#C8F7D6", 10, 13, v -> setTextInputMode(!textInputMode, true));
+        modeToggleBtn = makeBtn("CMD", "#2E523A", "#C8F7D6", 10, 13, v -> {
+            clearOverlayInputTarget();
+            setTextInputMode(!textInputMode, true);
+        });
 
         LinearLayout centerSlot = new LinearLayout(activity);
         centerSlot.setOrientation(LinearLayout.HORIZONTAL);
@@ -597,18 +603,14 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         buildInkCanvas();
         buildNumpadPane();
         buildClipboardPane();
-        buildStepsPane();
         contentHost.addView(inkCanvas, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         contentHost.addView(numpadPane, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         contentHost.addView(clipboardPane, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        contentHost.addView(stepsPane, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         numpadPane.setVisibility(View.GONE);
         clipboardPane.setVisibility(View.GONE);
-        stepsPane.setVisibility(View.GONE);
 
         padContainer.addView(body, bodyLp);
 
@@ -978,23 +980,18 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         showingClipboard = show;
         if (show) {
             showingNumpad = false;
-            showingSteps = false;
-            hideSoftKeyboard();
+            clearOverlayInputTarget();
             inkCanvas.setVisibility(View.GONE);
             numpadPane.setVisibility(View.GONE);
-            if (stepsPane != null) stepsPane.setVisibility(View.GONE);
-            if (stepsToggleBtn != null) stepsToggleBtn.setBackground(roundedBg("#233042", 7, "#475569"));
             clipboardPane.setVisibility(View.VISIBLE);
             clipToggleBtn.setBackground(roundedBg("#B45309", 7, "#FDE68A"));
             numToggleBtn.setText("123");
             numToggleBtn.setBackground(roundedBg("#253042", 7, "#60A5FA"));
         } else {
             clearOverlayInputTarget();
-            hideSoftKeyboard();
             clipboardPane.setVisibility(View.GONE);
-            inkCanvas.setVisibility((showingNumpad || showingSteps) ? View.GONE : View.VISIBLE);
+            inkCanvas.setVisibility(showingNumpad ? View.GONE : View.VISIBLE);
             numpadPane.setVisibility(showingNumpad ? View.VISIBLE : View.GONE);
-            if (stepsPane != null) stepsPane.setVisibility(showingSteps ? View.VISIBLE : View.GONE);
             clipToggleBtn.setBackground(roundedBg("#233042", 7, "#475569"));
         }
     }
@@ -1129,6 +1126,8 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         scriptTitleInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         scriptTitleInput.setSingleLine(true);
         scriptTitleInput.setShowSoftInputOnFocus(false);
+        scriptTitleInput.setFocusable(false);
+        scriptTitleInput.setFocusableInTouchMode(false);
         scriptTitleInput.setPadding(dp(8), dp(2), dp(8), dp(2));
         scriptTitleInput.setBackground(roundedBg("#0F172A", 6, "#475569"));
         scriptTitleInput.setOnClickListener(v -> targetOverlayInput(scriptTitleInput, "Script Title", 1, false));
@@ -1200,97 +1199,195 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         }
     }
 
-    private void buildStepsPane() {
+    private void buildFloatingStepsPopup(ViewGroup rootLayout) {
+        int popW = Math.max(dp(340), Math.min(Math.round(screenW * 0.64f), dp(580)));
+        int popH = Math.max(dp(210), Math.min(Math.round(screenH * 0.64f), dp(340)));
+
         stepsPane = new LinearLayout(activity);
         stepsPane.setOrientation(LinearLayout.VERTICAL);
-        stepsPane.setBackground(roundedBg("#161D2B", 9, "#38BDF8"));
-        stepsPane.setPadding(dp(6), dp(5), dp(6), dp(4));
+        stepsPane.setBackground(roundedBg("#F2111827", 12, "#38BDF8"));
+        stepsPane.setPadding(dp(8), dp(6), dp(8), dp(6));
+        stepsPane.setVisibility(View.GONE);
+        stepsPane.setClickable(true);
         stepsPane.setFocusable(false);
+        stepsPane.setFocusableInTouchMode(false);
 
-        LinearLayout header = new LinearLayout(activity);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(28));
-        hLp.bottomMargin = dp(4);
+        // --- 1. DRAGGABLE HEADER BAR (Drag anywhere like KEYS!) ---
+        LinearLayout titleBar = new LinearLayout(activity);
+        titleBar.setOrientation(LinearLayout.HORIZONTAL);
+        titleBar.setGravity(Gravity.CENTER_VERTICAL);
+        titleBar.setBackground(roundedBg("#1E293B", 8, "#334155"));
+        titleBar.setPadding(dp(8), dp(3), dp(5), dp(3));
+        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+        tbLp.bottomMargin = dp(5);
 
-        stepsSearchInput = new EditText(activity);
-        stepsSearchInput.setHint("Search #step / object (MIC or ✎)...");
-        stepsSearchInput.setHintTextColor(Color.parseColor("#94A3B8"));
-        stepsSearchInput.setTextColor(Color.WHITE);
-        stepsSearchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        stepsSearchInput.setSingleLine(true);
-        stepsSearchInput.setShowSoftInputOnFocus(false);
-        stepsSearchInput.setFocusable(false);
-        stepsSearchInput.setPadding(dp(8), dp(2), dp(8), dp(2));
-        stepsSearchInput.setBackground(roundedBg("#0F172A", 6, "#475569"));
-        stepsSearchInput.setOnClickListener(v -> targetOverlayInput(stepsSearchInput, "Search Steps", 2, false));
-        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-        sLp.rightMargin = dp(4);
-        header.addView(stepsSearchInput, sLp);
+        TextView dragTitle = new TextView(activity);
+        dragTitle.setText("☰  STEPS  (Drag to move)");
+        dragTitle.setTextColor(Color.parseColor("#7DD3FC"));
+        dragTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        dragTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        dragTitle.setIncludeFontPadding(false);
+        dragTitle.setSingleLine(true);
+        titleBar.addView(dragTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView writeSearchBtn = makeBtn("✎", "#92400E", "#FDE68A", 12, 14, v ->
-            targetOverlayInput(stepsSearchInput, "Search Steps", 2, true));
         TextView syncBtn = makeBtn("↻", "#1E3A5F", "#93C5FD", 12, 15, v -> {
             pollStepAcksAndStatus();
             refreshStepsList();
+            flashFeedback("Steps synced", BFVoiceController.STATUS_INFO);
         });
-        TextView clrStepsBtn = makeBtn("CLR", "#5C2626", "#FECACA", 10, 12, v -> {
+        TextView clrStepsBtn = makeBtn("CLR ALL", "#5C2626", "#FECACA", 9, 11, v -> {
             stepStore.clearAllSteps();
+            if (stepsSearchInput != null) stepsSearchInput.setText("");
             stepsPage = 0;
             cancelStepEdit();
             refreshStepsList();
             flashFeedback("Steps cleared", BFVoiceController.STATUS_INFO);
         });
-        addFixed(header, writeSearchBtn, dp(32), dp(26), dp(4));
-        addFixed(header, syncBtn, dp(32), dp(26), dp(4));
-        addFixed(header, clrStepsBtn, dp(40), dp(26), 0);
-        stepsPane.addView(header, hLp);
+        TextView closePopBtn = makeBtn("×", "#334155", "#FFFFFF", 13, 16, v -> showStepsPane(false));
 
-        // Inline EDIT + ML Kit ✎ + Blue Chip ▶ REBUILD banner (NO Gboard!)
+        addFixed(titleBar, syncBtn, dp(34), dp(26), dp(4));
+        addFixed(titleBar, clrStepsBtn, dp(58), dp(26), dp(4));
+        addFixed(titleBar, closePopBtn, dp(32), dp(26), 0);
+        stepsPane.addView(titleBar, tbLp);
+
+        titleBar.setOnTouchListener(new View.OnTouchListener() {
+            float downRawX, downRawY;
+            int startLeft, startTop;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                RelativeLayout.LayoutParams cur = (RelativeLayout.LayoutParams) stepsPane.getLayoutParams();
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downRawX = event.getRawX();
+                        downRawY = event.getRawY();
+                        startLeft = cur.leftMargin;
+                        startTop = cur.topMargin;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float dx = event.getRawX() - downRawX;
+                        float dy = event.getRawY() - downRawY;
+                        cur.leftMargin = Math.max(dp(4), Math.min(Math.round(startLeft + dx), screenW - cur.width - dp(4)));
+                        cur.topMargin = Math.max(dp(4), Math.min(Math.round(startTop + dy), screenH - cur.height - dp(4)));
+                        stepsPane.setLayoutParams(cur);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        prefs.edit()
+                            .putInt(KEY_STEPS_X, cur.leftMargin)
+                            .putInt(KEY_STEPS_Y, cur.topMargin)
+                            .apply();
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        // --- 2. SEARCH BAR (Zero Gboard + 1-tap Clear Search × + ML Kit ✎) ---
+        LinearLayout searchRow = new LinearLayout(activity);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(32));
+        srLp.bottomMargin = dp(5);
+
+        stepsSearchInput = new EditText(activity);
+        stepsSearchInput.setHint("Search #step, object, or command (Tap ✎ or MIC)...");
+        stepsSearchInput.setHintTextColor(Color.parseColor("#94A3B8"));
+        stepsSearchInput.setTextColor(Color.WHITE);
+        stepsSearchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        stepsSearchInput.setSingleLine(true);
+        stepsSearchInput.setShowSoftInputOnFocus(false);
+        stepsSearchInput.setFocusable(false);
+        stepsSearchInput.setFocusableInTouchMode(false);
+        stepsSearchInput.setPadding(dp(8), dp(2), dp(8), dp(2));
+        stepsSearchInput.setBackground(roundedBg("#0F172A", 6, "#475569"));
+        stepsSearchInput.setOnClickListener(v -> targetOverlayInput(stepsSearchInput, "Search Steps", 2, true));
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        sLp.rightMargin = dp(4);
+        searchRow.addView(stepsSearchInput, sLp);
+
+        TextView clearSearchBtn = makeBtn("×", "#334155", "#FCA5A5", 12, 14, v -> {
+            stepsSearchInput.setText("");
+            stepsPage = 0;
+            if (activeOverlayInput == stepsSearchInput) {
+                clearOverlayInputTarget();
+            }
+            refreshStepsList();
+        });
+        TextView writeSearchBtn = makeBtn("✎", "#92400E", "#FDE68A", 12, 15, v ->
+            targetOverlayInput(stepsSearchInput, "Search Steps", 2, true));
+        addFixed(searchRow, clearSearchBtn, dp(30), dp(28), dp(4));
+        addFixed(searchRow, writeSearchBtn, dp(36), dp(28), 0);
+        stepsPane.addView(searchRow, srLp);
+
+        // --- 3. SPACIOUS INLINE EDIT + BLUE CHIP ▶ REBUILD CARD (Shown when EDIT is tapped!) ---
         stepEditBanner = new LinearLayout(activity);
-        stepEditBanner.setOrientation(LinearLayout.HORIZONTAL);
-        stepEditBanner.setGravity(Gravity.CENTER_VERTICAL);
-        stepEditBanner.setPadding(dp(6), dp(3), dp(6), dp(3));
-        stepEditBanner.setBackground(roundedBg("#0F2942", 7, "#38BDF8"));
+        stepEditBanner.setOrientation(LinearLayout.VERTICAL);
+        stepEditBanner.setPadding(dp(8), dp(6), dp(8), dp(6));
+        stepEditBanner.setBackground(roundedBg("#0F2942", 8, "#38BDF8"));
         stepEditBanner.setVisibility(View.GONE);
         LinearLayout.LayoutParams ebLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(32));
-        ebLp.bottomMargin = dp(4);
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ebLp.bottomMargin = dp(6);
+
+        LinearLayout editTopRow = new LinearLayout(activity);
+        editTopRow.setOrientation(LinearLayout.HORIZONTAL);
+        editTopRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams etLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(24));
+        etLp.bottomMargin = dp(4);
 
         stepEditHeader = new TextView(activity);
         stepEditHeader.setTextColor(Color.parseColor("#7DD3FC"));
-        stepEditHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        stepEditHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         stepEditHeader.setTypeface(Typeface.DEFAULT_BOLD);
         stepEditHeader.setIncludeFontPadding(false);
-        LinearLayout.LayoutParams ehLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ehLp.rightMargin = dp(5);
-        stepEditBanner.addView(stepEditHeader, ehLp);
+        editTopRow.addView(stepEditHeader, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView clearEditBtn = makeBtn("CLR", "#334155", "#FCA5A5", 9, 11, v -> {
+            if (stepEditInput != null) {
+                stepEditInput.setText("");
+                refreshInkTargetBanner();
+            }
+        });
+        TextView cancelEditBtn = makeBtn("×", "#334155", "#FFFFFF", 12, 14, v -> cancelStepEdit());
+        addFixed(editTopRow, clearEditBtn, dp(42), dp(22), dp(4));
+        addFixed(editTopRow, cancelEditBtn, dp(28), dp(22), 0);
+        stepEditBanner.addView(editTopRow, etLp);
+
+        LinearLayout editInputRow = new LinearLayout(activity);
+        editInputRow.setOrientation(LinearLayout.HORIZONTAL);
+        editInputRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams eirLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
 
         stepEditInput = new EditText(activity);
         stepEditInput.setTextColor(Color.WHITE);
-        stepEditInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        stepEditInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         stepEditInput.setSingleLine(true);
         stepEditInput.setShowSoftInputOnFocus(false);
         stepEditInput.setFocusable(false);
-        stepEditInput.setPadding(dp(6), dp(1), dp(6), dp(1));
-        stepEditInput.setBackground(roundedBg("#09121E", 5, "#F59E0B"));
-        stepEditInput.setOnClickListener(v -> targetOverlayInput(stepEditInput, "Edit Step", 2, false));
+        stepEditInput.setFocusableInTouchMode(false);
+        stepEditInput.setPadding(dp(8), dp(2), dp(8), dp(2));
+        stepEditInput.setBackground(roundedBg("#09121E", 6, "#F59E0B"));
+        stepEditInput.setOnClickListener(v -> targetOverlayInput(stepEditInput, "Edit Step", 2, true));
         LinearLayout.LayoutParams eiLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-        eiLp.rightMargin = dp(4);
-        stepEditBanner.addView(stepEditInput, eiLp);
+        eiLp.rightMargin = dp(5);
+        editInputRow.addView(stepEditInput, eiLp);
 
-        TextView writeEditBtn = makeBtn("✎", "#92400E", "#FDE68A", 12, 14, v ->
+        TextView writeEditBtn = makeBtn("✎", "#92400E", "#FDE68A", 12, 15, v ->
             targetOverlayInput(stepEditInput, "Edit Step", 2, true));
-        TextView rebuildChip = makeBtn("▶ REBUILD", "#2563EB", "#FFFFFF", 9, 12, v -> executeBlueChipRebuild());
-        rebuildChip.setBackground(roundedBg("#2563EB", 12, "#93C5FD"));
-        TextView cancelBtn = makeBtn("×", "#334155", "#FFFFFF", 11, 13, v -> cancelStepEdit());
-        addFixed(stepEditBanner, writeEditBtn, dp(32), dp(26), dp(4));
-        addFixed(stepEditBanner, rebuildChip, dp(74), dp(26), dp(4));
-        addFixed(stepEditBanner, cancelBtn, dp(26), dp(26), 0);
+        TextView rebuildChip = makeBtn("▶ REBUILD", "#2563EB", "#FFFFFF", 10, 13, v -> executeBlueChipRebuild());
+        rebuildChip.setBackground(roundedBg("#2563EB", 14, "#93C5FD"));
+        addFixed(editInputRow, writeEditBtn, dp(36), dp(34), dp(5));
+        addFixed(editInputRow, rebuildChip, dp(90), dp(34), 0);
+        stepEditBanner.addView(editInputRow, eirLp);
+
         stepsPane.addView(stepEditBanner, ebLp);
 
+        // --- 4. SPACIOUS SCROLLABLE STEPS LIST ---
         ScrollView scroll = new ScrollView(activity);
         scroll.setVerticalScrollBarEnabled(true);
         scroll.setFocusable(false);
@@ -1301,15 +1398,15 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         stepsPane.addView(scroll, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // Compact Pagination Bar for 2,000+ steps smooth browsing
+        // --- 5. PAGINATION FOOTER (Handles 2,000+ Steps Effortlessly) ---
         LinearLayout pagerBar = new LinearLayout(activity);
         pagerBar.setOrientation(LinearLayout.HORIZONTAL);
         pagerBar.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams pgLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(24));
-        pgLp.topMargin = dp(3);
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(28));
+        pgLp.topMargin = dp(5);
 
-        stepsPrevBtn = makeBtn("◀ PREV", "#1E293B", "#93C5FD", 9, 11, v -> {
+        stepsPrevBtn = makeBtn("◀ PREV", "#1E293B", "#93C5FD", 10, 12, v -> {
             if (stepsPage > 0) {
                 stepsPage--;
                 refreshStepsList();
@@ -1317,18 +1414,18 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         });
         stepsPageLabel = new TextView(activity);
         stepsPageLabel.setText("0 steps");
-        stepsPageLabel.setTextColor(Color.parseColor("#94A3B8"));
-        stepsPageLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        stepsPageLabel.setTextColor(Color.parseColor("#CBD5E1"));
+        stepsPageLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         stepsPageLabel.setTypeface(Typeface.DEFAULT_BOLD);
         stepsPageLabel.setGravity(Gravity.CENTER);
         stepsPageLabel.setIncludeFontPadding(false);
-        stepsNextBtn = makeBtn("NEXT ▶", "#1E293B", "#93C5FD", 9, 11, v -> {
+        stepsNextBtn = makeBtn("NEXT ▶", "#1E293B", "#93C5FD", 10, 12, v -> {
             stepsPage++;
             refreshStepsList();
         });
-        addFixed(pagerBar, stepsPrevBtn, dp(58), dp(22), dp(6));
+        addFixed(pagerBar, stepsPrevBtn, dp(68), dp(26), dp(6));
         pagerBar.addView(stepsPageLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        addFixed(pagerBar, stepsNextBtn, dp(58), dp(22), 0);
+        addFixed(pagerBar, stepsNextBtn, dp(68), dp(26), 0);
         stepsPane.addView(pagerBar, pgLp);
 
         stepsSearchInput.addTextChangedListener(new TextWatcher() {
@@ -1339,37 +1436,45 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             }
             @Override public void afterTextChanged(Editable s) {}
         });
+
+        int defX = Math.max(dp(58), (screenW - popW) / 2);
+        int defY = dp(26);
+        int savedX = Math.max(dp(4), Math.min(prefs.getInt(KEY_STEPS_X, defX), screenW - popW - dp(4)));
+        int savedY = Math.max(dp(4), Math.min(prefs.getInt(KEY_STEPS_Y, defY), screenH - popH - dp(4)));
+
+        RelativeLayout.LayoutParams popLp = new RelativeLayout.LayoutParams(popW, popH);
+        popLp.leftMargin = savedX;
+        popLp.topMargin = savedY;
+        rootLayout.addView(stepsPane, popLp);
     }
 
     private void toggleStepsPane() {
-        if (showingSteps) {
-            showStepsPane(false);
-        } else {
-            showStepsPane(true);
-            refreshStepsList();
-        }
+        showStepsPane(!showingSteps);
     }
 
     private void showStepsPane(boolean show) {
         showingSteps = show;
         if (show) {
-            showingNumpad = false;
-            showingClipboard = false;
-            inkCanvas.setVisibility(View.GONE);
-            numpadPane.setVisibility(View.GONE);
-            clipboardPane.setVisibility(View.GONE);
-            clipToggleBtn.setBackground(roundedBg("#233042", 7, "#475569"));
-            numToggleBtn.setText("123");
-            numToggleBtn.setBackground(roundedBg("#253042", 7, "#60A5FA"));
-            stepsPane.setVisibility(View.VISIBLE);
-            stepsToggleBtn.setBackground(roundedBg("#2563EB", 7, "#93C5FD"));
+            pollStepAcksAndStatus();
+            if (stepsPane != null) {
+                stepsPane.setVisibility(View.VISIBLE);
+                stepsPane.bringToFront();
+            }
+            if (stepsToggleBtn != null) {
+                stepsToggleBtn.setBackground(roundedBg("#2563EB", 7, "#93C5FD"));
+            }
+            refreshStepsList();
         } else {
-            hideSoftKeyboard();
-            stepsPane.setVisibility(View.GONE);
-            stepsToggleBtn.setBackground(roundedBg("#233042", 7, "#475569"));
-            inkCanvas.setVisibility((showingNumpad || showingClipboard) ? View.GONE : View.VISIBLE);
-            numpadPane.setVisibility(showingNumpad ? View.VISIBLE : View.GONE);
-            clipboardPane.setVisibility(showingClipboard ? View.VISIBLE : View.GONE);
+            cancelStepEdit();
+            if (activeOverlayInput == stepsSearchInput) {
+                clearOverlayInputTarget();
+            }
+            if (stepsPane != null) {
+                stepsPane.setVisibility(View.GONE);
+            }
+            if (stepsToggleBtn != null) {
+                stepsToggleBtn.setBackground(roundedBg("#233042", 7, "#475569"));
+            }
         }
     }
 
@@ -1377,14 +1482,26 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         if (step == null) return;
         editingStep = step;
         String objLbl = (step.objName == null || step.objName.isEmpty()) ? "Scene" : step.objName;
-        stepEditHeader.setText("#" + step.stepNum + " " + objLbl);
+        stepEditHeader.setText("Editing #" + step.stepNum + "  •  " + objLbl);
         stepEditInput.setText(step.command);
         stepEditInput.setSelection(stepEditInput.getText().length());
         stepEditBanner.setVisibility(View.VISIBLE);
-        targetOverlayInput(stepEditInput, "#" + step.stepNum + " " + objLbl, 2, false);
         if (step.objName != null && !step.objName.trim().isEmpty()) {
             BFBlenderBridge.sendHighlightObject(step.objName);
-            flashFeedback("Glowing: " + step.objName + " (MIC or ✎ to edit)", BFVoiceController.STATUS_INFO);
+        }
+        // Automatically open our ML Kit keyboard underneath ready to edit this step!
+        if (!padVisible) {
+            setPadVisible(true);
+        }
+        targetOverlayInput(stepEditInput, "#" + step.stepNum + " " + objLbl, 2, true);
+        if (stepsPane != null) {
+            // Move floating popup slightly up so keyboard underneath doesn't cover the Edit Box!
+            RelativeLayout.LayoutParams lp = (RelativeLayout.LayoutParams) stepsPane.getLayoutParams();
+            if (lp != null) {
+                lp.topMargin = dp(6);
+                stepsPane.setLayoutParams(lp);
+            }
+            stepsPane.bringToFront();
         }
     }
 
@@ -1396,7 +1513,6 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         if (stepEditBanner != null) {
             stepEditBanner.setVisibility(View.GONE);
         }
-        hideSoftKeyboard();
         BFBlenderBridge.sendClearHighlight();
     }
 
@@ -1420,33 +1536,38 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             flashFeedback("Re-ran #" + editingStep.stepNum, BFVoiceController.STATUS_INFO);
         }
         editingStep = null;
-        stepEditBanner.setVisibility(View.GONE);
-        hideSoftKeyboard();
+        clearOverlayInputTarget();
+        if (stepEditBanner != null) {
+            stepEditBanner.setVisibility(View.GONE);
+        }
+        setTextInputMode(false, false);
         refreshStepsList();
     }
 
     private void refreshStepsList() {
         if (stepsListContainer == null) return;
         stepsListContainer.removeAllViews();
-        String q = stepsSearchInput != null ? stepsSearchInput.getText().toString() : "";
+        String q = stepsSearchInput != null ? stepsSearchInput.getText().toString().trim() : "";
         int total = stepStore.getStepCount(q);
         int maxPage = Math.max(0, (total - 1) / STEPS_PAGE_SIZE);
         if (stepsPage > maxPage) stepsPage = maxPage;
         if (stepsPageLabel != null) {
             stepsPageLabel.setText(total == 0
-                ? "0 steps"
-                : ("Page " + (stepsPage + 1) + "/" + (maxPage + 1) + "  (" + total + " steps)"));
+                ? (q.isEmpty() ? "0 steps" : "0 matches for '" + q + "'")
+                : ("Page " + (stepsPage + 1) + "/" + (maxPage + 1) + "  •  " + total + " steps"));
         }
         if (stepsPrevBtn != null) stepsPrevBtn.setAlpha(stepsPage > 0 ? 1.0f : 0.35f);
         if (stepsNextBtn != null) stepsNextBtn.setAlpha(stepsPage < maxPage ? 1.0f : 0.35f);
         List<BFStepStore.StepRecord> records = stepStore.getStepsPage(q, STEPS_PAGE_SIZE, stepsPage * STEPS_PAGE_SIZE);
         if (records.isEmpty()) {
             TextView empty = new TextView(activity);
-            empty.setText("No steps recorded yet. Run commands from CLIP, SAVED scripts, or MIC.");
+            empty.setText(q.isEmpty()
+                ? "No steps recorded yet. Run commands from CLIP, MIC, or Handwriting."
+                : "No steps match '" + q + "'. Tap × in search bar to show all steps.");
             empty.setTextColor(Color.parseColor("#94A3B8"));
-            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
             empty.setGravity(Gravity.CENTER);
-            empty.setPadding(dp(8), dp(16), dp(8), dp(16));
+            empty.setPadding(dp(12), dp(22), dp(12), dp(22));
             stepsListContainer.addView(empty);
             return;
         }
@@ -1455,32 +1576,34 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             LinearLayout row = new LinearLayout(activity);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(6), dp(4), dp(6), dp(4));
-            row.setBackground(roundedBg("#1E293B", 6, "#475569"));
+            row.setMinimumHeight(dp(42));
+            row.setPadding(dp(7), dp(5), dp(7), dp(5));
+            row.setBackground(roundedBg("#1E293B", 8, "#334155"));
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rlp.bottomMargin = dp(4);
+            rlp.bottomMargin = dp(5);
 
-            TextView tvNum = makeBtn("#" + rec.stepNum, "#0F172A", "#93C5FD", 9, 11, null);
+            TextView tvNum = makeBtn("#" + rec.stepNum, "#0F172A", "#93C5FD", 10, 12, null);
             String objLbl = (rec.objName == null || rec.objName.isEmpty()) ? "Scene" : rec.objName;
-            TextView tvObj = makeBtn(objLbl, "#1E3A5F", "#38BDF8", 9, 11, null);
-            addFixed(row, tvNum, dp(36), dp(24), dp(4));
-            addFixed(row, tvObj, dp(74), dp(24), dp(5));
+            TextView tvObj = makeBtn(objLbl, "#1E3A5F", "#38BDF8", 10, 12, null);
+            addFixed(row, tvNum, dp(42), dp(30), dp(5));
+            addFixed(row, tvObj, dp(84), dp(30), dp(7));
 
             TextView tvCmd = new TextView(activity);
             tvCmd.setText(rec.command);
             tvCmd.setTextColor(Color.parseColor("#F8FAFC"));
-            tvCmd.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            tvCmd.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            tvCmd.setTypeface(Typeface.DEFAULT_BOLD);
             tvCmd.setIncludeFontPadding(false);
-            tvCmd.setSingleLine(true);
+            tvCmd.setMaxLines(2);
             row.addView(tvCmd, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            TextView btnEdit = makeBtn("EDIT", "#2563EB", "#FFFFFF", 9, 11, v -> startStepEdit(rec));
-            addFixed(row, btnEdit, dp(44), dp(24), 0);
+            TextView btnEdit = makeBtn("EDIT", "#2563EB", "#FFFFFF", 11, 13, v -> startStepEdit(rec));
+            btnEdit.setBackground(roundedBg("#2563EB", 8, "#93C5FD"));
+            addFixed(row, btnEdit, dp(60), dp(34), 0);
             stepsListContainer.addView(row, rlp);
         }
     }
-
     private void pollStepAcksAndStatus() {
         List<BFBlenderBridge.StepAck> acks = BFBlenderBridge.consumeStepAcks();
         if (!acks.isEmpty()) {
@@ -1518,6 +1641,9 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
     private void targetOverlayInput(EditText target, String title, int returnTab, boolean openInkNow) {
         if (target == null) return;
+        if (activeOverlayInput != null && activeOverlayInput != target) {
+            activeOverlayInput.setBackground(roundedBg("#0F172A", 6, "#475569"));
+        }
         activeOverlayInput = target;
         activeOverlayInputTitle = title != null ? title : "Field";
         overlayReturnTab = returnTab;
@@ -1526,12 +1652,14 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         hideSystemImeOnly();
         refreshInkTargetBanner();
         if (openInkNow) {
+            if (!padVisible) {
+                setPadVisible(true);
+            }
             showingClipboard = false;
-            showingSteps = false;
             showingNumpad = false;
             if (clipboardPane != null) clipboardPane.setVisibility(View.GONE);
-            if (stepsPane != null) stepsPane.setVisibility(View.GONE);
             if (numpadPane != null) numpadPane.setVisibility(View.GONE);
+            if (clipToggleBtn != null) clipToggleBtn.setBackground(roundedBg("#233042", 7, "#475569"));
             if (inkCanvas != null) inkCanvas.setVisibility(View.VISIBLE);
             if (inkTargetBanner != null) inkTargetBanner.setVisibility(View.VISIBLE);
             setTextInputMode(true, false);
@@ -1576,10 +1704,10 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
     private void finishOverlayInkWrite() {
         int back = overlayReturnTab;
-        if (inkTargetBanner != null) inkTargetBanner.setVisibility(View.GONE);
+        clearOverlayInputTarget();
         setTextInputMode(false, false);
         if (back == 2) {
-            showStepsPane(true);
+            if (stepsPane != null) stepsPane.bringToFront();
             refreshStepsList();
         } else if (back == 1) {
             showClipboardPane(true);
@@ -1968,6 +2096,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                     flashStatus("✓ " + pt.displayLabel);
                 }, 90);
             } else {
+                stepStore.insertStep("ink", "", pt.displayLabel, "OK");
                 BFKeyInjector.executeTransform(pt.op, pt.axis, pt.value);
                 lastTransformAppliedMs = System.currentTimeMillis();
                 flashStatus("✓ " + pt.displayLabel);
@@ -2023,19 +2152,12 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
     private void showTab(boolean numpad) {
         showingClipboard = false;
-        showingSteps = false;
-        hideSoftKeyboard();
+        clearOverlayInputTarget();
         if (clipboardPane != null) {
             clipboardPane.setVisibility(View.GONE);
         }
-        if (stepsPane != null) {
-            stepsPane.setVisibility(View.GONE);
-        }
         if (clipToggleBtn != null) {
             clipToggleBtn.setBackground(roundedBg("#233042", 7, "#475569"));
-        }
-        if (stepsToggleBtn != null) {
-            stepsToggleBtn.setBackground(roundedBg("#233042", 7, "#475569"));
         }
         showingNumpad = numpad;
         inkCanvas.setVisibility(numpad ? View.GONE : View.VISIBLE);
@@ -2076,6 +2198,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 setTextInputMode(true, false);
             }
         } else {
+            clearOverlayInputTarget();
             hideSoftKeyboard();
             if (hudPill != null && voiceController != null && voiceController.isListening()) {
                 showHudPill("●", "#38BDF8", "Listening...", "#E0F2FE", true);
@@ -2087,7 +2210,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 setTextInputMode(false, false);
             }
         }
-        if (enforceFullscreen != null) {
+        if (!visible && enforceFullscreen != null) {
             handler.postDelayed(enforceFullscreen, 120);
         }
     }
@@ -2219,6 +2342,9 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         handler.removeCallbacks(pollBridgeFeedbackTask);
         handler.removeCallbacks(pollStepAcksTask);
         BFBlenderBridge.sendClearHighlight();
+        if (stepsPane != null && rootLayout != null) {
+            try { rootLayout.removeView(stepsPane); } catch (Throwable ignored) {}
+        }
         voiceController.destroy();
         if (mlRecognizer != null) {
             try { mlRecognizer.close(); } catch (Throwable ignored) {}
