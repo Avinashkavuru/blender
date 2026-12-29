@@ -1129,9 +1129,9 @@ public class BFTouchOverlay implements SDLActivity.BFTextInputHook, BFVoiceContr
             return;
         }
 
-        // In CMD mode: single/short shortcut sequence -> BFKeyInjector; natural command -> Bridge + SQLite
-        if (BFKeyInjector.isValidShortcutSequence(text)) {
-            BFKeyInjector.sendCommandSequence(text, mCtrlHeld, mShiftHeld, mAltHeld, true);
+        // In CMD mode: shortcut/transform sequence -> verified BFKeyInjector/Bridge; natural command -> Bridge + SQLite
+        if (isLocalShortcutSequence(text)) {
+            dispatchLocalShortcutSequence(text, mCtrlHeld, mShiftHeld, mAltHeld);
             clearStickyModifiers();
             setLiveStatus("\u2192 " + text, true);
         } else {
@@ -1140,6 +1140,113 @@ public class BFTouchOverlay implements SDLActivity.BFTextInputHook, BFVoiceContr
             BFBlenderBridge.sendNaturalCommand(fixed, sid);
             setLiveStatus("\u2192 " + fixed, true);
         }
+    }
+
+    private boolean isLocalShortcutSequence(String raw) {
+        if (raw == null) {
+            return false;
+        }
+        String up = raw.trim().toUpperCase(Locale.US);
+        if (up.isEmpty() || up.contains(" ")) {
+            return false;
+        }
+        if ("TAB".equals(up) || "ESC".equals(up) || "ENTER".equals(up) || "DEL".equals(up)) {
+            return true;
+        }
+        if (up.matches("^[A-Z]$")) {
+            return true;
+        }
+        if (up.matches("^F([1-9]|1[0-2])$")) {
+            return true;
+        }
+        if (up.matches("^NUM([0-9]|\\.)$")) {
+            return true;
+        }
+        if (up.matches("^[GRS][XYZ]?(-?\\d+(\\.\\d+)?)?$")) {
+            return true;
+        }
+        if (up.matches("^(CTRL|SHIFT|ALT)(\\+(CTRL|SHIFT|ALT))*\\+([A-Z0-9]|TAB|ESC|F([1-9]|1[0-2]))$")) {
+            return true;
+        }
+        return false;
+    }
+
+    private void dispatchLocalShortcutSequence(String raw, boolean ctrl, boolean shift, boolean alt) {
+        String up = raw.trim().toUpperCase(Locale.US);
+        boolean c = ctrl;
+        boolean s = shift;
+        boolean a = alt;
+
+        // Modifier combo e.g. CTRL+TAB, CTRL+B, SHIFT+A
+        if (up.contains("+")) {
+            String[] parts = up.split("\\+");
+            String key = parts[parts.length - 1];
+            for (int i = 0; i < parts.length - 1; i++) {
+                if ("CTRL".equals(parts[i])) {
+                    c = true;
+                } else if ("SHIFT".equals(parts[i])) {
+                    s = true;
+                } else if ("ALT".equals(parts[i])) {
+                    a = true;
+                }
+            }
+            if ("TAB".equals(key)) {
+                BFKeyInjector.executeShortcut("TAB", c, s, a);
+            } else if ("ESC".equals(key)) {
+                BFKeyInjector.sendKey(KeyEvent.KEYCODE_ESCAPE);
+            } else {
+                BFKeyInjector.executeShortcut(key, c, s, a);
+            }
+            return;
+        }
+
+        if ("TAB".equals(up)) {
+            if (c || s || a) {
+                BFKeyInjector.executeShortcut("TAB", c, s, a);
+            } else {
+                BFKeyInjector.sendKey(KeyEvent.KEYCODE_TAB);
+            }
+            return;
+        }
+        if ("ESC".equals(up)) {
+            BFKeyInjector.sendKey(KeyEvent.KEYCODE_ESCAPE);
+            return;
+        }
+        if ("ENTER".equals(up)) {
+            BFKeyInjector.sendKey(KeyEvent.KEYCODE_ENTER);
+            return;
+        }
+        if ("DEL".equals(up)) {
+            BFKeyInjector.sendKey(KeyEvent.KEYCODE_FORWARD_DEL);
+            return;
+        }
+        if (up.startsWith("NUM")) {
+            BFKeyInjector.executeNumpad(up.substring(3), c, s, a, 1);
+            return;
+        }
+        // Transform with numeric value e.g. SX5, GZ-2.5, R45 -> direct native bridge transform
+        if (up.matches("^[GRS][XYZ]?-?\\d+(\\.\\d+)?$")) {
+            String op = up.substring(0, 1);
+            int idx = 1;
+            String axis = "";
+            if (idx < up.length() && (up.charAt(idx) == 'X' || up.charAt(idx) == 'Y' || up.charAt(idx) == 'Z')) {
+                axis = up.substring(idx, idx + 1);
+                idx++;
+            }
+            try {
+                double val = Double.parseDouble(up.substring(idx));
+                BFBlenderBridge.sendTransform(op, axis, val);
+                return;
+            } catch (Exception ignored) {
+            }
+        }
+        // 2-letter transform+axis e.g. GX, RY, SZ
+        if (up.matches("^[GRS][XYZ]$") && !c && !s && !a) {
+            BFKeyInjector.executeShortcut(up.substring(0, 1), false, false, false);
+            BFKeyInjector.executeShortcut(up.substring(1, 2), false, false, false);
+            return;
+        }
+        BFKeyInjector.executeShortcut(up, c, s, a);
     }
 
     private void handleNumpadKey(String tok) {
