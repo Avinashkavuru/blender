@@ -70,6 +70,7 @@ public class BFStepStore extends SQLiteOpenHelper {
             + ")"
         );
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_steps_obj ON " + TBL_STEPS + " (obj_name)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_steps_num ON " + TBL_STEPS + " (step_num)");
 
         db.execSQL(
             "CREATE TABLE IF NOT EXISTS " + TBL_SCRIPTS + " ("
@@ -223,6 +224,76 @@ public class BFStepStore extends SQLiteOpenHelper {
         cv.put("command", newCommand == null ? "" : newCommand.trim());
         cv.put("status", "REBUILDING");
         db.update(TBL_STEPS, cv, "id = ?", new String[]{String.valueOf(stepId)});
+    }
+
+
+    public synchronized int getStepCount(String filter) {
+        SQLiteDatabase db = getReadableDatabase();
+        String q = filter == null ? "" : filter.trim();
+        Cursor c = null;
+        try {
+            if (q.isEmpty()) {
+                c = db.rawQuery("SELECT COUNT(*) FROM " + TBL_STEPS, null);
+            } else {
+                String like = "%" + q + "%";
+                c = db.rawQuery(
+                    "SELECT COUNT(*) FROM " + TBL_STEPS
+                    + " WHERE CAST(step_num AS TEXT) LIKE ? OR obj_name LIKE ? OR command LIKE ?",
+                    new String[]{like, like, like}
+                );
+            }
+            if (c.moveToFirst()) {
+                return c.getInt(0);
+            }
+        } finally {
+            if (c != null) {
+                c.close();
+            }
+        }
+        return 0;
+    }
+
+    public synchronized List<StepRecord> getStepsPage(String filter, int limit, int offset) {
+        List<StepRecord> out = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        String q = filter == null ? "" : filter.trim();
+        int safeLim = Math.max(10, Math.min(200, limit));
+        int safeOff = Math.max(0, offset);
+        String limitClause = safeOff + "," + safeLim;
+        Cursor c = null;
+        try {
+            if (q.isEmpty()) {
+                c = db.query(TBL_STEPS, null, null, null, null, null, "id DESC", limitClause);
+            } else {
+                String like = "%" + q + "%";
+                c = db.query(
+                    TBL_STEPS,
+                    null,
+                    "CAST(step_num AS TEXT) LIKE ? OR obj_name LIKE ? OR command LIKE ?",
+                    new String[]{like, like, like},
+                    null,
+                    null,
+                    "id DESC",
+                    limitClause
+                );
+            }
+            while (c.moveToNext()) {
+                StepRecord r = new StepRecord();
+                r.id = c.getLong(c.getColumnIndexOrThrow("id"));
+                r.stepNum = c.getInt(c.getColumnIndexOrThrow("step_num"));
+                r.batchId = c.getString(c.getColumnIndexOrThrow("batch_id"));
+                r.objName = c.getString(c.getColumnIndexOrThrow("obj_name"));
+                r.command = c.getString(c.getColumnIndexOrThrow("command"));
+                r.status = c.getString(c.getColumnIndexOrThrow("status"));
+                r.createdAt = c.getLong(c.getColumnIndexOrThrow("created_at"));
+                out.add(r);
+            }
+        } finally {
+            if (c != null) {
+                c.close();
+            }
+        }
+        return out;
     }
 
     public synchronized List<StepRecord> getSteps(String filter, int limit) {
