@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-bf_native_bridge.py — Blender 5.3.0 Android Native Bridge (V18)
+bf_native_bridge.py — Blender 5.3.0 Android Native Bridge (V18 + V17 Full Restore)
 5-Layer RNA + bmesh Engine with:
   1. Chunked Native Fast Batch Queue (15-20 steps / 40ms tick, yields on heavy ops)
   2. RAM-Safe Batch Undo Grouping (single undo_push at batch end)
@@ -9,6 +9,8 @@ bf_native_bridge.py — Blender 5.3.0 Android Native Bridge (V18)
   5. Procedural PBR Materials (stone, wood, water, brick, marble, grass) + Glow Emission
   6. Sky & World Lighting Presets (Nishita Sky + Sun 4.5 + Studio 3-point)
   7. Curved Pipe, Arch, Stairs N, Fuzzy Typo Auto-Fix + Telugu Bridge
+  8. Full V17 Spatial & Modeling Commands: Size AxBxC, On Top of <obj>, Snap Under,
+     Frame All, Apply Object Transform, Color <mat>, Add Sun/Camera, Inset, etc.
 """
 
 import collections
@@ -32,7 +34,7 @@ except ImportError:
     Euler = None
 
 
-BRIDGE_VERSION = "18.0"
+BRIDGE_VERSION = "18.1"
 TICK_INTERVAL_SEC = 0.04
 MAX_STEPS_PER_TICK = 18
 MAX_TICK_BUDGET_SEC = 0.028
@@ -87,7 +89,6 @@ def _resolve_bridge_dir():
     global _ACTIVE_BRIDGE_DIR
     if _ACTIVE_BRIDGE_DIR and os.path.isdir(_ACTIVE_BRIDGE_DIR):
         return _ACTIVE_BRIDGE_DIR
-    # Prefer a dir that already has a queue file written by Android
     for d in _candidate_dirs():
         q = os.path.join(d, "bf_cmd_queue.jsonl")
         if os.path.exists(q):
@@ -340,18 +341,19 @@ EXACT_TYPO_MAP = {
 FUZZY_VOCAB = sorted(set([
     "add", "create", "cube", "sphere", "cylinder", "cone", "torus", "plane",
     "grid", "monkey", "circle", "stairs", "arch", "curved", "pipe", "camera",
-    "light", "move", "grab", "rotate", "scale", "width", "height", "length",
+    "light", "sun", "move", "grab", "rotate", "scale", "width", "height", "length",
     "depth", "radius", "size", "dimensions", "location", "bevel", "extrude",
     "inset", "subdivide", "solidify", "subsurf", "mirror", "array", "remesh",
     "decimate", "wireframe", "boolean", "subtract", "union", "intersect",
-    "material", "stone", "wood", "water", "brick", "marble", "grass", "metal",
-    "gold", "silver", "chrome", "copper", "glass", "glow", "emission",
+    "material", "color", "stone", "wood", "water", "brick", "marble", "grass",
+    "metal", "gold", "silver", "chrome", "copper", "glass", "glow", "emission",
     "orange", "blue", "white", "cyan", "green", "purple", "yellow", "pink",
     "golden", "hour", "sunset", "daylight", "night", "moonlight", "studio",
     "lights", "smooth", "flat", "shade", "delete", "duplicate", "rename",
-    "select", "deselect", "join", "parent", "origin", "apply", "clear",
-    "scene", "undo", "redo", "edit", "object", "mode", "render", "save",
-    "segments", "thickness", "angle", "roughness", "metallic", "ground",
+    "select", "deselect", "join", "parent", "origin", "apply", "transform",
+    "clear", "scene", "undo", "redo", "edit", "object", "mode", "render",
+    "save", "segments", "thickness", "angle", "roughness", "metallic",
+    "ground", "under", "frame",
 ]))
 
 _SKIP_FUZZY = {
@@ -375,10 +377,9 @@ def normalize_and_fix_typos(raw_cmd):
         if k in text:
             text = text.replace(k, " " + v + " ")
 
-    # Collapse whitespace
     text = re.sub(r"\s+", " ", text).strip()
 
-    # 2. Protect object names after rename/select/boolean <op>
+    # 2. Protect object names after rename / select / on top of / under
     tokens = text.split(" ")
     out = []
     preserve_next = False
@@ -393,9 +394,12 @@ def normalize_and_fix_typos(raw_cmd):
             out.append(clean)
             preserve_next = True
             continue
+        if clean == "of" and len(out) >= 2 and out[-2].lower() == "on" and out[-1].lower() == "top":
+            out.append(tok)
+            preserve_next = True
+            continue
 
-        # Context-aware "with" -> "width" fix:
-        # Keep "with" in "cut with cube", "boolean with", "align with"
+        # Context-aware "with" -> "width" fix (never breaks "Cut with cube")
         if clean == "with":
             prev_low = out[-1].lower() if out else ""
             next_low = tokens[idx + 1].lower() if idx + 1 < len(tokens) else ""
@@ -408,12 +412,10 @@ def normalize_and_fix_typos(raw_cmd):
             out.append(tok)
             continue
 
-        # Exact typo map
         if clean in EXACT_TYPO_MAP:
             out.append(EXACT_TYPO_MAP[clean])
             continue
 
-        # Fuzzy snap only for >= 4 letter pure alpha words not in skip/vocab
         if (
             len(clean) >= 4
             and clean.isalpha()
@@ -434,7 +436,7 @@ def normalize_and_fix_typos(raw_cmd):
 
 
 # ==============================================================================
-# CONTEXT & SCENE HELPERS
+# CONTEXT & SPATIAL HELPERS
 # ==============================================================================
 
 def _is_heavy_command(cmd_low):
@@ -501,6 +503,27 @@ def _link_mesh_object(name, bm, location=(0.0, 0.0, 0.0), smooth=False):
     bpy.context.collection.objects.link(obj)
     _set_active_and_select(obj, exclusive=True)
     return obj
+
+
+def _world_bbox_bounds(obj):
+    bpy.context.view_layer.update()
+    pts = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    xs = [p.x for p in pts]
+    ys = [p.y for p in pts]
+    zs = [p.z for p in pts]
+    return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
+
+
+def _find_reference_object(exclude_obj, named=None):
+    if named:
+        nl = named.strip().lower()
+        for o in bpy.data.objects:
+            if o != exclude_obj and o.name.lower() == nl:
+                return o
+    mesh_objs = [o for o in bpy.data.objects if o != exclude_obj and o.type == "MESH"]
+    if mesh_objs:
+        return mesh_objs[-1]
+    return None
 
 
 def _parse_float(text, key, default):
@@ -651,7 +674,6 @@ def _create_curved_pipe(cmd_low):
         theta = t * angle_rad
         cx = bend_r * math.cos(theta) - bend_r
         cz = bend_r * math.sin(theta)
-        # Radial outward in XZ plane is (cos(theta), 0, sin(theta)), binormal is (0, 1, 0)
         rx, rz = math.cos(theta), math.sin(theta)
         ring = []
         for j in range(ring_segs):
@@ -670,7 +692,6 @@ def _create_curved_pipe(cmd_low):
             jn = (j + 1) % ring_segs
             bm.faces.new((r0[j], r0[jn], r1[jn], r1[j]))
 
-    # Cap ends cleanly unless full 360 loop
     if angle_deg < 359.0:
         bm.faces.new(list(reversed(rings[0])))
         bm.faces.new(list(rings[-1]))
@@ -711,11 +732,9 @@ def _create_arch(cmd_low):
         bm.faces.new((v3, v2, v6, v7))
         bm.faces.new((v4, v5, v1, v0))
 
-    # Left and right pillars
     _add_prism(-outer_r, -inner_r, 0.0, pillar_h)
     _add_prism(inner_r, outer_r, 0.0, pillar_h)
 
-    # Semicircular arch span (voussoir ring)
     rings = []
     for i in range(segs + 1):
         ang = math.pi * (1.0 - i / float(segs))
@@ -745,7 +764,6 @@ def _create_arch(cmd_low):
 
 def _create_stairs(cmd_low):
     _ensure_object_mode()
-    # Accept "add stairs 12" or "add stairs steps 12"
     m_num = re.search(r"\bstairs\s+(\d+)", cmd_low)
     n_steps = int(m_num.group(1)) if m_num else _parse_int(cmd_low, "steps", 10)
     n_steps = max(1, min(200, n_steps))
@@ -804,7 +822,6 @@ def _apply_boolean_clean(target, cutter, operation="DIFFERENCE"):
 
     applied = False
     _set_active_and_select(target, exclusive=True)
-    # Try direct depsgraph evaluated mesh bake (100% context-independent on Android!)
     try:
         deps = bpy.context.evaluated_depsgraph_get()
         eval_obj = target.evaluated_get(deps)
@@ -824,7 +841,6 @@ def _apply_boolean_clean(target, cutter, operation="DIFFERENCE"):
         except Exception:
             applied = False
 
-    # Cleanup cutter object & unreferenced mesh
     try:
         cutter_mesh = cutter.data
         bpy.data.objects.remove(cutter, do_unlink=True)
@@ -840,6 +856,9 @@ def _apply_boolean_clean(target, cutter, operation="DIFFERENCE"):
 def _smart_cut_with_primitive(cmd_low):
     target = _get_active_obj()
     if target is None or target.type != "MESH":
+        meshes_in_scene = [o for o in bpy.data.objects if o.type == "MESH"]
+        target = meshes_in_scene[-1] if meshes_in_scene else None
+    if target is None or target.type != "MESH":
         return False, "Select a mesh object before cutting", None
 
     shape = "cube"
@@ -848,7 +867,6 @@ def _smart_cut_with_primitive(cmd_low):
     elif "sphere" in cmd_low:
         shape = "sphere"
 
-    # Compute target bounding-box center & dimensions
     bb_world = [target.matrix_world @ Vector(corner) for corner in target.bound_box]
     center = sum(bb_world, Vector((0.0, 0.0, 0.0))) / 8.0
     dims = target.dimensions
@@ -876,7 +894,6 @@ def _smart_cut_with_primitive(cmd_low):
         bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=16, radius=rad)
 
     cutter = _link_mesh_object("__BF_Cutter__", bm, location=cutter_loc, smooth=False)
-    # Optional explicit dimensions on cutter
     w = _parse_float(cmd_low, "width", -1.0)
     h = _parse_float(cmd_low, "height", -1.0)
     d = _parse_float(cmd_low, "length", -1.0)
@@ -903,7 +920,6 @@ def _handle_boolean_command(cmd_low):
     if target is None:
         return False, "No active target object for boolean", None
 
-    # Check if a named cutter object is mentioned
     m = re.search(r"boolean\s+(?:subtract|difference|union|intersect)\s+([a-zA-Z0-9_.-]+)", cmd_low)
     cutter = None
     if m:
@@ -936,13 +952,6 @@ def _set_socket(node, names, val):
                 return node.inputs[n]
             except Exception:
                 pass
-    return None
-
-
-def _get_socket(node, names):
-    for n in names:
-        if n in node.inputs:
-            return node.inputs[n]
     return None
 
 
@@ -1387,7 +1396,6 @@ def _rebuild_single_object(obj_name, recipe_cmds, edited_step_id=-1):
     orig_parent = target.parent if target else None
     orig_children = list(target.children) if target else []
 
-    # Delete ONLY this single object without touching any other scene object
     if target is not None:
         old_data = target.data
         bpy.data.objects.remove(target, do_unlink=True)
@@ -1398,7 +1406,6 @@ def _rebuild_single_object(obj_name, recipe_cmds, edited_step_id=-1):
             except Exception:
                 pass
 
-    # Replay ONLY this object's recipe steps cleanly from step 1
     rebuilt = None
     ran = 0
     for r_cmd in recipe_cmds:
@@ -1412,7 +1419,6 @@ def _rebuild_single_object(obj_name, recipe_cmds, edited_step_id=-1):
             ran += 1
 
     if rebuilt is not None:
-        # Restore exact name, collections, parent & children
         rebuilt.name = orig_name
         for c in list(rebuilt.users_collection):
             if c not in orig_cols:
@@ -1437,7 +1443,6 @@ def _rebuild_single_object(obj_name, recipe_cmds, edited_step_id=-1):
             except Exception:
                 pass
 
-        # Save updated recipe onto rebuilt object
         new_recipe_objs = [{"step_id": -1, "cmd": str(c).strip()} for c in recipe_cmds if str(c).strip()]
         try:
             rebuilt["bf_recipe_json"] = json.dumps(new_recipe_objs, ensure_ascii=False)
@@ -1460,7 +1465,7 @@ def _rebuild_single_object(obj_name, recipe_cmds, edited_step_id=-1):
 
 
 # ==============================================================================
-# LAYER 5: UNIVERSAL NATURAL COMMAND ENGINE (RNA + BMESH)
+# LAYER 5: UNIVERSAL NATURAL COMMAND ENGINE (V17 + V18 RNA + BMESH)
 # ==============================================================================
 
 def _execute_natural_core(raw_cmd, record_recipe=True, step_id=-1):
@@ -1471,12 +1476,12 @@ def _execute_natural_core(raw_cmd, record_recipe=True, step_id=-1):
 
     obj = _get_active_obj()
 
-    # 1. Clear scene / undo / redo
+    # 1. Clear scene / undo / redo / Frame All
     if cmd_low in ("clear scene", "delete all", "reset scene", "new scene"):
         _clear_highlight()
         _ensure_object_mode()
         for o in list(bpy.data.objects):
-            if o.type in ("MESH", "CURVE", "EMPTY", "TEXT"):
+            if o.type in ("MESH", "CURVE", "EMPTY", "TEXT", "LIGHT"):
                 bpy.data.objects.remove(o, do_unlink=True)
         _prune_orphans()
         return True, "Scene cleared", None
@@ -1494,6 +1499,19 @@ def _execute_natural_core(raw_cmd, record_recipe=True, step_id=-1):
             return True, "Redo", _get_active_obj()
         except Exception as e:
             return False, "Redo failed: " + str(e), _get_active_obj()
+
+    if cmd_low in ("frame all", "view all", "fit all", "zoom all"):
+        try:
+            for area in bpy.context.screen.areas:
+                if area.type == "VIEW_3D":
+                    reg = next((r for r in area.regions if r.type == "WINDOW"), None)
+                    if reg is not None:
+                        with bpy.context.temp_override(area=area, region=reg):
+                            bpy.ops.view3d.view_all(center=False)
+                    break
+        except Exception:
+            pass
+        return True, "Frame All", obj
 
     # 2. Sky & World Lighting Presets
     if "golden hour" in cmd_low:
@@ -1514,6 +1532,21 @@ def _execute_natural_core(raw_cmd, record_recipe=True, step_id=-1):
     if "studio light" in cmd_low or cmd_low == "studio":
         ok, msg = _apply_lighting_preset("studio")
         return ok, msg, obj
+
+    # 2b. Lights & Camera (V17: "Add sun", "Add camera")
+    if re.match(r"^(?:add|create|spawn)\s+(?:a\s+)?sun\b", cmd_low):
+        energy = _parse_float(cmd_low, "energy", 4.5)
+        loc = _parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 12.0)
+        lobj = _spawn_light("Sun", "SUN", energy, (1.0, 0.96, 0.90), loc, (45.0, 0.0, 35.0))
+        _set_active_and_select(lobj, exclusive=True)
+        return True, "Added Sun", lobj
+
+    if re.match(r"^(?:add|create|spawn)\s+(?:a\s+)?(?:point\s+)?light\b", cmd_low):
+        energy = _parse_float(cmd_low, "energy", 250.0)
+        loc = _parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 5.0)
+        lobj = _spawn_light("PointLight", "POINT", energy, (1.0, 0.96, 0.92), loc, (0.0, 0.0, 0.0))
+        _set_active_and_select(lobj, exclusive=True)
+        return True, "Added Light", lobj
 
     # 3. Architectural / Special Primitives (Curved Pipe, Arch, Stairs N)
     if "curved pipe" in cmd_low:
@@ -1573,8 +1606,8 @@ def _execute_natural_core(raw_cmd, record_recipe=True, step_id=-1):
 
     # 7. Procedural PBR Materials (stone, wood, water, brick, marble, grass)
     for pbr_kind in ("stone", "wood", "water", "brick", "marble", "grass"):
-        if re.search(r"\b(?:material|mat|pbr|texture|make|set|apply)?\s*" + pbr_kind + r"\b", cmd_low) and (
-            cmd_low == pbr_kind or any(w in cmd_low for w in ("material", "pbr", "texture", "make ", "set ", "apply "))
+        if re.search(r"\b(?:material|mat|pbr|texture|color|colour|make|set|apply)?\s*" + pbr_kind + r"\b", cmd_low) and (
+            cmd_low == pbr_kind or any(w in cmd_low for w in ("material", "color", "colour", "pbr", "texture", "make ", "set ", "apply "))
         ):
             if obj is None:
                 return False, "Select an object for " + pbr_kind + " material", None
@@ -1583,7 +1616,7 @@ def _execute_natural_core(raw_cmd, record_recipe=True, step_id=-1):
                 _record_recipe_step(obj, cmd_norm, step_id)
             return ok, msg, obj
 
-    # 8. Basic Color / Metal / Glass Materials
+    # 8. Basic Color / Metal / Glass Materials ("Material gold", "Color gold", etc.)
     for col_key in BASIC_COLORS:
         if cmd_low == col_key or re.search(r"\b(?:material|color|colour|paint|make|set)\s+" + col_key + r"\b", cmd_low):
             if obj is None:
@@ -1662,12 +1695,66 @@ def _execute_natural_core(raw_cmd, record_recipe=True, step_id=-1):
                 _record_recipe_step(obj, cmd_norm, step_id)
             return True, "Shaded flat: " + obj.name, obj
 
-    # 10. Transforms (Move / Location / Rotate / Scale / Dimensions / Ground Snap)
+    # 10. V17 Spatial Alignment & Transforms
     if obj is not None:
+        # V17: "Apply Object Transform" / "Apply transform" / "Apply scale"
+        if "apply" in cmd_low and any(w in cmd_low for w in ("transform", "scale", "rotation", "all")):
+            _ensure_object_mode()
+            _set_active_and_select(obj, exclusive=True)
+            do_loc = "all" in cmd_low or "location" in cmd_low
+            do_rot = "all" in cmd_low or "transform" in cmd_low or "rotation" in cmd_low
+            do_scl = "all" in cmd_low or "transform" in cmd_low or "scale" in cmd_low
+            try:
+                bpy.ops.object.transform_apply(location=do_loc, rotation=do_rot, scale=do_scl)
+            except Exception:
+                if obj.type == "MESH":
+                    mat = obj.matrix_basis.copy()
+                    if not do_loc:
+                        mat.translation = (0.0, 0.0, 0.0)
+                    bm = bmesh.new()
+                    bm.from_mesh(obj.data)
+                    bmesh.ops.transform(bm, matrix=mat, verts=bm.verts)
+                    bm.normal_update()
+                    bm.to_mesh(obj.data)
+                    bm.free()
+                    if do_loc:
+                        obj.location = (0.0, 0.0, 0.0)
+                    if do_rot:
+                        obj.rotation_euler = (0.0, 0.0, 0.0)
+                    if do_scl:
+                        obj.scale = (1.0, 1.0, 1.0)
+            if record_recipe:
+                _record_recipe_step(obj, cmd_norm, step_id)
+            return True, "Apply Object Transform", obj
+
+        # V17: "On Top of <ObjName>" / "Snap on top"
+        m_top = re.match(r"^(?:snap\s+)?on\s+top(?:\s+of\s+(.+))?$", cmd_norm.strip(), re.IGNORECASE)
+        if m_top:
+            ref_name = m_top.group(1).strip() if m_top.group(1) else None
+            ref = _find_reference_object(obj, ref_name)
+            if ref is not None:
+                _rx0, _rx1, _ry0, _ry1, _rz0, rz1 = _world_bbox_bounds(ref)
+                _ox0, _ox1, _oy0, _oy1, oz0, _oz1 = _world_bbox_bounds(obj)
+                obj.location.z += (rz1 - oz0)
+                if record_recipe:
+                    _record_recipe_step(obj, cmd_norm, step_id)
+                return True, "On Top of " + ref.name, obj
+
+        # V17: "snap under" / "snap under <ObjName>"
+        m_under = re.match(r"^snap\s+under(?:\s+(?:of\s+)?(.+))?$", cmd_norm.strip(), re.IGNORECASE)
+        if m_under:
+            ref_name = m_under.group(1).strip() if m_under.group(1) else None
+            ref = _find_reference_object(obj, ref_name)
+            if ref is not None:
+                _rx0, _rx1, _ry0, _ry1, rz0, _rz1 = _world_bbox_bounds(ref)
+                _ox0, _ox1, _oy0, _oy1, _oz0, oz1 = _world_bbox_bounds(obj)
+                obj.location.z += (rz0 - oz1)
+                if record_recipe:
+                    _record_recipe_step(obj, cmd_norm, step_id)
+                return True, "Snap under " + ref.name, obj
+
         if "snap to ground" in cmd_low or "drop to ground" in cmd_low or "on ground" in cmd_low:
-            bpy.context.view_layer.update()
-            bb = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
-            min_z = min(v.z for v in bb)
+            _ox0, _ox1, _oy0, _oy1, min_z, _oz1 = _world_bbox_bounds(obj)
             obj.location.z -= min_z
             if record_recipe:
                 _record_recipe_step(obj, cmd_norm, step_id)
@@ -1741,7 +1828,19 @@ def _execute_natural_core(raw_cmd, record_recipe=True, step_id=-1):
                 _record_recipe_step(obj, cmd_norm, step_id)
             return True, "Scaled " + obj.name, obj
 
-        # Explicit dimensions ("width 3", "height 2.5", "length 4", "dimensions 2 3 4")
+        # V17 & V18 Dimensions: "Size 0.9x0.9x3.2", "dimensions 2 3 4", "width 3", "height 2.5"
+        m_size3 = re.search(
+            r"\b(?:size|dimensions)\s+(-?\d+(?:\.\d+)?)\s*[x*, ]\s*(-?\d+(?:\.\d+)?)\s*[x*, ]\s*(-?\d+(?:\.\d+)?)",
+            cmd_low,
+        )
+        if m_size3:
+            bpy.context.view_layer.update()
+            sx, sy, sz = float(m_size3.group(1)), float(m_size3.group(2)), float(m_size3.group(3))
+            obj.dimensions = Vector((sx, sy, sz))
+            if record_recipe:
+                _record_recipe_step(obj, cmd_norm, step_id)
+            return True, "Size " + str(sx) + "x" + str(sy) + "x" + str(sz), obj
+
         if any(k in cmd_low for k in ("width", "height", "length", "depth", "dimensions")):
             bpy.context.view_layer.update()
             changed = False
@@ -1768,7 +1867,7 @@ def _execute_natural_core(raw_cmd, record_recipe=True, step_id=-1):
                     _record_recipe_step(obj, cmd_norm, step_id)
                 return True, "Updated dimensions on " + obj.name, obj
 
-        # 11. Modifiers & BMesh Ops (Bevel, Solidify, Subsurf, Array, Mirror, Extrude, Subdivide, Remesh)
+        # 11. Modifiers & BMesh Ops (Bevel, Solidify, Subsurf, Array, Mirror, Extrude, Inset, Subdivide)
         if "bevel" in cmd_low and obj.type == "MESH":
             nums = _extract_all_numbers(cmd_low)
             width_b = _parse_float(cmd_low, "width", nums[0] if nums else 0.08)
@@ -1841,6 +1940,22 @@ def _execute_natural_core(raw_cmd, record_recipe=True, step_id=-1):
             if record_recipe:
                 _record_recipe_step(obj, cmd_norm, step_id)
             return True, "Extruded top faces by " + str(dist), obj
+
+        if "inset" in cmd_low and obj.type == "MESH":
+            nums = _extract_all_numbers(cmd_low)
+            thick = nums[0] if nums else 0.12
+            bm = bmesh.new()
+            bm.from_mesh(obj.data)
+            bm.faces.ensure_lookup_table()
+            top_faces = [f for f in bm.faces if f.normal.z > 0.5] or list(bm.faces)
+            bmesh.ops.inset_individual(bm, faces=top_faces, thickness=thick, depth=0.0)
+            bm.normal_update()
+            bm.to_mesh(obj.data)
+            bm.free()
+            obj.data.update()
+            if record_recipe:
+                _record_recipe_step(obj, cmd_norm, step_id)
+            return True, "Inset faces by " + str(thick), obj
 
         if "subdivide" in cmd_low and obj.type == "MESH":
             nums = _extract_all_numbers(cmd_low)
@@ -1963,7 +2078,6 @@ def _dispatch_single_item(item):
                 bpy.context.view_layer.update()
             except Exception:
                 pass
-            # Single RAM-safe undo snapshot for the entire batch!
             try:
                 bpy.ops.ed.undo_push(message="BF Batch (" + str(done) + " steps)")
             except Exception:
