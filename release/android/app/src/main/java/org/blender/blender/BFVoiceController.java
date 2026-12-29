@@ -55,6 +55,9 @@ public final class BFVoiceController {
     private boolean pendingStartAfterPermission = false;
     private int consecutiveHardErrors = 0;
     private String lastPartialText = "";
+    private boolean teluguVoiceMode = false;
+    private final BFTeluguTranslator teluguTranslator;
+    private final BFStepStore stepStore;
 
     private static final Pattern AXIS_PAT =
         Pattern.compile("\\b(?:(x|ex|eggs)|(y|why)|(z|zed|zee))(?=[\\s\\d.+-]|$)");
@@ -72,7 +75,27 @@ public final class BFVoiceController {
     public BFVoiceController(Activity activity, Listener listener) {
         this.activity = activity;
         this.listener = listener;
+        this.teluguTranslator = new BFTeluguTranslator();
+        this.stepStore = BFStepStore.getInstance(activity);
         initTts();
+    }
+
+    public boolean isTeluguVoiceMode() {
+        return teluguVoiceMode;
+    }
+
+    public void toggleVoiceLanguage() {
+        teluguVoiceMode = !teluguVoiceMode;
+        String label = teluguVoiceMode ? "Voice: తెలుగు (te-IN)" : "Voice: English (en-IN)";
+        notifyState(continuousActive, label, STATUS_INFO);
+        if (continuousActive) {
+            teardownRecognizer();
+            scheduleRestart(200);
+        }
+    }
+
+    public BFTeluguTranslator getTranslator() {
+        return teluguTranslator;
     }
 
     private void initTts() {
@@ -291,6 +314,10 @@ public final class BFVoiceController {
             intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, activity.getPackageName());
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+            if (teluguVoiceMode) {
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "te-IN");
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "te-IN");
+            }
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L);
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L);
 
@@ -317,6 +344,9 @@ public final class BFVoiceController {
         handler.removeCallbacks(restartSessionTask);
         handler.removeCallbacks(pollBridgeStatusTask);
         teardownRecognizer();
+        if (teluguTranslator != null) {
+            teluguTranslator.close();
+        }
         if (tts != null) {
             try { tts.stop(); tts.shutdown(); } catch (Throwable ignored) {}
             tts = null;
@@ -341,17 +371,37 @@ public final class BFVoiceController {
 
     private void handleSpokenResult(String rawSpoken) {
         if (rawSpoken == null || rawSpoken.trim().isEmpty()) return;
-        String lower = rawSpoken.toLowerCase(Locale.US).trim();
-        if (lower.equals("stop mic") || lower.equals("stop listening") || lower.equals("mic off")) {
+        final String trimmed = rawSpoken.trim();
+        String lower = trimmed.toLowerCase(Locale.US);
+        if (lower.equals("stop mic") || lower.equals("stop listening") || lower.equals("mic off")
+                || trimmed.contains("మైక్ ఆపు") || trimmed.equals("ఆపు")) {
             stopListening();
             return;
         }
         if (listener != null && listener.isTextDictationMode()) {
-            listener.onDictatedText(rawSpoken.trim());
-            notifyState(continuousActive, rawSpoken.trim(), STATUS_OK);
+            if (BFTeluguTranslator.containsTeluguScript(trimmed) || BFTeluguTranslator.looksLikeTenglish(trimmed)) {
+                teluguTranslator.translateToBlenderEnglish(trimmed, (eng, wasTr) -> {
+                    String finalTxt = (eng != null && !eng.isEmpty()) ? eng : trimmed;
+                    listener.onDictatedText(finalTxt);
+                    notifyState(continuousActive, finalTxt, STATUS_OK);
+                });
+            } else {
+                listener.onDictatedText(trimmed);
+                notifyState(continuousActive, trimmed, STATUS_OK);
+            }
             return;
         }
-        executeChainedSteps(rawSpoken, true);
+        if (BFTeluguTranslator.containsTeluguScript(trimmed) || BFTeluguTranslator.looksLikeTenglish(trimmed)) {
+            teluguTranslator.translateToBlenderEnglish(trimmed, (eng, wasTr) -> {
+                String finalCmd = (eng != null && !eng.isEmpty()) ? eng : trimmed;
+                if (wasTr) {
+                    notifyState(continuousActive, "తె→EN: " + finalCmd, STATUS_INFO);
+                }
+                executeChainedSteps(finalCmd, true);
+            });
+            return;
+        }
+        executeChainedSteps(trimmed, true);
     }
 
     /**
@@ -536,7 +586,8 @@ public final class BFVoiceController {
         // 6. Universal 5-Layer Blender RNA + bmesh Engine in bf_native_bridge.py!
         if (BFBlenderBridge.isReady()) {
             BFBlenderBridge.clearStatus();
-            BFBlenderBridge.sendNaturalCommand(norm);
+            long sid = stepStore != null ? stepStore.insertStep("voice", "", norm, "QUEUED") : -1L;
+            BFBlenderBridge.sendNaturalCommand(norm, sid);
             notifyState(continuousActive, "→ " + rawSpoken, STATUS_INFO);
             scheduleStatusPoll();
             return true;
