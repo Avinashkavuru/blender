@@ -1,16 +1,16 @@
-# -*- coding: utf-8 -*-
 """
-bf_native_bridge.py — Blender 5.3.0 Android Native Bridge (V18 + V17 Full Restore)
-5-Layer RNA + bmesh Engine with:
-  1. Chunked Native Fast Batch Queue (15-20 steps / 40ms tick, yields on heavy ops)
-  2. RAM-Safe Batch Undo Grouping (single undo_push at batch end)
-  3. Non-Destructive Object Recipe + Live Highlight Glow + Single-Object In-Place Rebuild
-  4. 1-Command Smart Boolean Cutter (auto-apply + cutter cleanup)
-  5. Procedural PBR Materials (stone, wood, water, brick, marble, grass) + Glow Emission
-  6. Sky & World Lighting Presets (Nishita Sky + Sun 4.5 + Studio 3-point)
-  7. Curved Pipe, Arch, Stairs N, Fuzzy Typo Auto-Fix + Telugu Bridge
-  8. Full V17 Spatial & Modeling Commands: Size AxBxC, On Top of <obj>, Snap Under,
-     Frame All, Apply Object Transform, Color <mat>, Add Sun/Camera, Inset, etc.
+bf_native_bridge.py (V16) - 5-Layer Universal Blender RNA + bmesh Smart Voice & Keymap Engine.
+Auto-loaded by Blender 5.3 from 5.3/scripts/startup/ on every launch.
+
+Layers:
+  1. Global Phonetic & Verb Normalizer + Custom User JSON Aliases (/sdcard/Download/bf_voice_aliases.json)
+  2. Unlimited Multi-Step Sentence Chainer ("Add cube and grab 5 X and add bevel 0.2 segments 4")
+  3. Live Blender RNA Modifier & Property Engine (controls ALL 50+ modifiers & their parameters dynamically!)
+  4. Workspace Tab Switcher, Properties Tab Navigator, "Go Back" History Stack, Scene Object & Collection Resolver
+  5. Relative Modeling ("thinner / taller / more"), Bounding-Box Alignment ("put on floor / snap under /
+     front left corner / mirror 4 corners"), Plain-English Shape Intents ("make it round / flat / hollow /
+     smooth / connect"), Camera-Space bmesh Smart Selections ("bottom part / below cut / diagonal /
+     holes / last N faces / shortest path"), & Quick Materials ("color red / gold / glass / wood")!
 """
 
 import collections
@@ -19,27 +19,20 @@ import json
 import math
 import os
 import re
-import tempfile
 import time
+import bpy
+import bmesh
+from mathutils import Vector, Euler
 
-try:
-    import bpy
-    import bmesh
-    from mathutils import Vector, Matrix, Euler
-except ImportError:
-    bpy = None
-    bmesh = None
-    Vector = None
-    Matrix = None
-    Euler = None
+_POLL_INTERVAL = 0.04
+_REGISTERED = False
+_OP_INDEX = None
+_LAST_EDITOR_HINT = ""
+_CUSTOM_ALIASES_CACHE = None
+_CUSTOM_ALIASES_MTIME = 0.0
 
-
-BRIDGE_VERSION = "18.1"
-TICK_INTERVAL_SEC = 0.04
-MAX_STEPS_PER_TICK = 18
-MAX_TICK_BUDGET_SEC = 0.028
-
-_ACTIVE_BRIDGE_DIR = None
+_MAX_STEPS_PER_TICK = 18
+_MAX_TICK_BUDGET_SEC = 0.028
 _PENDING_QUEUE = collections.deque()
 _BATCH_STATE = {
     "active": False,
@@ -56,125 +49,1461 @@ _HIGHLIGHT_STATE = {
     "orig_active_idx": 0,
 }
 _RECIPES_CACHE = {}
-_TIMER_REGISTERED = False
 
+# State memory for fluent interactive voice modeling
+_STATE = {
+    "active_mod_name": "",
+    "active_target_kind": "",  # "modifier" | "material" | "light" | "camera"
+    "last_object_name": "",
+    "prev_object_name": "",
+    "last_relative_cmd": "",
+    "last_cut_z": None,
+    "nav_history": [],  # list of ("workspace", name) | ("prop_tab", ctx) | ("mode", mode)
+}
 
-# ==============================================================================
-# IPC DIRECTORY & FILE HELPERS
-# ==============================================================================
+_TOOL_FOR_OP = {
+    "G": "builtin.move",
+    "R": "builtin.rotate",
+    "S": "builtin.scale",
+    "W": "builtin.select_box",
+    "C": "builtin.select_circle",
+    "E": "builtin.extrude_region",
+    "I": "builtin.inset_faces",
+    "K": "builtin.knife",
+}
 
-def _candidate_dirs():
-    cands = []
-    env_custom = os.environ.get("BF_BRIDGE_DIR")
-    if env_custom:
-        cands.append(env_custom)
-    env_tmp = os.environ.get("TMPDIR")
-    if env_tmp:
-        cands.append(env_tmp)
-    cands.extend([
-        "/data/user/0/org.blender.blender/cache",
-        "/data/data/org.blender.blender/cache",
-        tempfile.gettempdir(),
-    ])
-    seen = set()
-    out = []
-    for d in cands:
-        if d and d not in seen:
-            seen.add(d)
-            out.append(d)
-    return out
+_KEY_TO_BLENDER_TYPE = {
+    "0": "ZERO", "1": "ONE", "2": "TWO", "3": "THREE", "4": "FOUR",
+    "5": "FIVE", "6": "SIX", "7": "SEVEN", "8": "EIGHT", "9": "NINE",
+    "TAB": "TAB", "SPACE": "SPACE", "ENTER": "RET", "RETURN": "RET",
+    "ESC": "ESC", "ESCAPE": "ESC", "DEL": "DEL", "DELETE": "DEL",
+    "BACKSPACE": "BACK_SPACE", "BKSP": "BACK_SPACE",
+    "HOME": "HOME", "END": "END", "PGUP": "PAGE_UP", "PGDN": "PAGE_DOWN",
+    "UP": "UP_ARROW", "DOWN": "DOWN_ARROW", "LEFT": "LEFT_ARROW", "RIGHT": "RIGHT_ARROW",
+    ".": "PERIOD", ",": "COMMA", "/": "SLASH", "\\": "BACK_SLASH",
+    "-": "MINUS", "+": "PLUS", "=": "EQUAL", ";": "SEMI_COLON", "'": "QUOTE",
+    "[": "LEFT_BRACKET", "]": "RIGHT_BRACKET", "`": "ACCENT_GRAVE", "~": "ACCENT_GRAVE",
+    "NUM0": "NUMPAD_0", "NUM1": "NUMPAD_1", "NUM2": "NUMPAD_2", "NUM3": "NUMPAD_3",
+    "NUM4": "NUMPAD_4", "NUM5": "NUMPAD_5", "NUM6": "NUMPAD_6", "NUM7": "NUMPAD_7",
+    "NUM8": "NUMPAD_8", "NUM9": "NUMPAD_9", "NUM.": "NUMPAD_PERIOD",
+    "NUM/": "NUMPAD_SLASH", "NUM+": "NUMPAD_PLUS", "NUM-": "NUMPAD_MINUS",
+    "NUM*": "NUMPAD_ASTERIX", "NUMENTER": "NUMPAD_ENTER",
+}
+for _ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+    _KEY_TO_BLENDER_TYPE[_ch] = _ch
+for _fn in range(1, 13):
+    _KEY_TO_BLENDER_TYPE[f"F{_fn}"] = f"F{_fn}"
 
+_MODE_KEYMAPS = {
+    "OBJECT": ["Object Mode", "Object Non-modal"],
+    "EDIT_MESH": ["Mesh", "Object Non-modal"],
+    "SCULPT": ["Sculpt", "Object Non-modal"],
+    "EDIT_CURVE": ["Curve", "Object Non-modal"],
+    "EDIT_SURFACE": ["Curve", "Object Non-modal"],
+    "EDIT_ARMATURE": ["Armature", "Object Non-modal"],
+    "POSE": ["Pose", "Object Non-modal"],
+    "PAINT_WEIGHT": ["Weight Paint", "Object Non-modal"],
+    "PAINT_VERTEX": ["Vertex Paint", "Object Non-modal"],
+    "PAINT_TEXTURE": ["Image Paint", "Object Non-modal"],
+    "EDIT_GPENCIL": ["Grease Pencil", "Grease Pencil Edit Mode"],
+    "PAINT_GPENCIL": ["Grease Pencil", "Grease Pencil Draw Mode"],
+    "SCULPT_GPENCIL": ["Grease Pencil", "Grease Pencil Sculpt Mode"],
+    "EDIT_GREASE_PENCIL": ["Grease Pencil", "Grease Pencil Edit Mode"],
+    "PAINT_GREASE_PENCIL": ["Grease Pencil", "Grease Pencil Draw Mode"],
+}
 
-def _resolve_bridge_dir():
-    global _ACTIVE_BRIDGE_DIR
-    if _ACTIVE_BRIDGE_DIR and os.path.isdir(_ACTIVE_BRIDGE_DIR):
-        return _ACTIVE_BRIDGE_DIR
-    for d in _candidate_dirs():
-        q = os.path.join(d, "bf_cmd_queue.jsonl")
-        if os.path.exists(q):
-            _ACTIVE_BRIDGE_DIR = d
-            return d
-    for d in _candidate_dirs():
-        if os.path.isdir(d) and os.access(d, os.W_OK):
-            _ACTIVE_BRIDGE_DIR = d
-            return d
-    fallback = tempfile.gettempdir()
-    _ACTIVE_BRIDGE_DIR = fallback
-    return fallback
+_AREA_KEYMAPS = {
+    "VIEW_3D": ["3D View", "3D View Generic", "Frames"],
+    "IMAGE_EDITOR": ["UV Editor", "Image", "Image Generic"],
+    "NODE_EDITOR": ["Node Editor", "Node Generic"],
+    "OUTLINER": ["Outliner"],
+    "FILE_BROWSER": ["File Browser", "File Browser Main", "File Browser Buttons"],
+    "DOPESHEET_EDITOR": ["Dopesheet", "Dopesheet Generic", "Frames"],
+    "GRAPH_EDITOR": ["Graph Editor", "Graph Editor Generic", "Frames"],
+    "NLA_EDITOR": ["NLA Editor", "NLA Generic", "Frames"],
+    "SEQUENCE_EDITOR": ["Sequencer", "SequencerCommon", "Frames"],
+    "PROPERTIES": ["Property Editor"],
+    "TEXT_EDITOR": ["Text", "Text Generic"],
+}
+
+_OP_MODULES = (
+    "mesh", "object", "view3d", "transform", "sculpt", "uv", "curve",
+    "armature", "pose", "node", "outliner", "file", "screen", "wm",
+    "ed", "render", "material", "anim", "paint", "grease_pencil",
+    "gpencil", "collection", "camera", "light", "image", "import_scene", "export_scene",
+)
+
+_MODIFIER_MAP = {
+    "bevel": "BEVEL",
+    "subdivision": "SUBSURF",
+    "subsurf": "SUBSURF",
+    "subdiv": "SUBSURF",
+    "mirror": "MIRROR",
+    "solidify": "SOLIDIFY",
+    "thickness": "SOLIDIFY",
+    "array": "ARRAY",
+    "boolean": "BOOLEAN",
+    "smooth": "SMOOTH",
+    "decimate": "DECIMATE",
+    "wireframe": "WIREFRAME",
+    "skin": "SKIN",
+    "screw": "SCREW",
+    "triangulate": "TRIANGULATE",
+    "displace": "DISPLACE",
+    "remesh": "REMESH",
+    "weld": "WELD",
+    "weighted normal": "WEIGHTED_NORMAL",
+    "simple deform": "SIMPLE_DEFORM",
+    "bend": "SIMPLE_DEFORM",
+    "twist": "SIMPLE_DEFORM",
+    "lattice": "LATTICE",
+    "shrinkwrap": "SHRINKWRAP",
+    "curve": "CURVE",
+}
+
+_RNA_PROP_ALIASES = {
+    "shape": "profile",
+    "curve": "profile",
+    "amount": "width",
+    "size": "width",
+    "bevel": "width",
+    "segment": "segments",
+    "segments": "segments",
+    "level": "levels",
+    "levels": "levels",
+    "render levels": "render_levels",
+    "thick": "thickness",
+    "thickness": "thickness",
+    "count": "count",
+    "copies": "count",
+    "repeat": "count",
+    "factor": "factor",
+    "ratio": "ratio",
+    "iterations": "iterations",
+    "angle": "angle_limit",
+    "clamp": "use_clamp_overlap",
+    "clipping": "use_clip",
+    "merge": "use_mirror_merge",
+    "strength": "strength",
+    "energy": "energy",
+    "power": "energy",
+    "focal": "lens",
+    "focal length": "lens",
+    "lens": "lens",
+    "samples": "taa_render_samples",
+    "roughness": "roughness",
+    "metallic": "metallic",
+}
+
+_PROP_TABS = {
+    "modifiers": "MODIFIER",
+    "modifier": "MODIFIER",
+    "materials": "MATERIAL",
+    "material": "MATERIAL",
+    "world": "WORLD",
+    "render": "RENDER",
+    "output": "OUTPUT",
+    "scene": "SCENE",
+    "object": "OBJECT",
+    "physics": "PHYSICS",
+    "constraints": "CONSTRAINT",
+    "constraint": "CONSTRAINT",
+    "data": "DATA",
+    "object data": "DATA",
+    "particles": "PARTICLES",
+    "texture": "TEXTURE",
+    "textures": "TEXTURE",
+    "tool": "TOOL",
+}
+
+_WORKSPACE_ALIASES = {
+    "layout": "Layout",
+    "modeling": "Modeling",
+    "modelling": "Modeling",
+    "sculpting": "Sculpting",
+    "sculpt": "Sculpting",
+    "uv": "UV Editing",
+    "uv editing": "UV Editing",
+    "texture paint": "Texture Paint",
+    "shading": "Shading",
+    "animation": "Animation",
+    "rendering": "Rendering",
+    "compositing": "Compositing",
+    "geometry nodes": "Geometry Nodes",
+    "scripting": "Scripting",
+}
+
+_COLOR_PRESETS = {
+    "red": ((0.82, 0.08, 0.08, 1.0), 0.0, 0.45, 0.0),
+    "blue": ((0.08, 0.28, 0.85, 1.0), 0.0, 0.45, 0.0),
+    "green": ((0.09, 0.62, 0.18, 1.0), 0.0, 0.48, 0.0),
+    "yellow": ((0.92, 0.78, 0.08, 1.0), 0.0, 0.42, 0.0),
+    "orange": ((0.92, 0.36, 0.05, 1.0), 0.0, 0.45, 0.0),
+    "purple": ((0.48, 0.12, 0.78, 1.0), 0.0, 0.45, 0.0),
+    "pink": ((0.92, 0.32, 0.62, 1.0), 0.0, 0.42, 0.0),
+    "white": ((0.92, 0.92, 0.92, 1.0), 0.0, 0.45, 0.0),
+    "black": ((0.04, 0.04, 0.05, 1.0), 0.0, 0.40, 0.0),
+    "grey": ((0.35, 0.36, 0.38, 1.0), 0.0, 0.52, 0.0),
+    "gray": ((0.35, 0.36, 0.38, 1.0), 0.0, 0.52, 0.0),
+    "brown": ((0.32, 0.16, 0.06, 1.0), 0.0, 0.68, 0.0),
+    "wood": ((0.36, 0.19, 0.08, 1.0), 0.0, 0.65, 0.0),
+    "stone": ((0.42, 0.41, 0.39, 1.0), 0.0, 0.82, 0.0),
+    "gold": ((0.95, 0.74, 0.22, 1.0), 1.0, 0.20, 0.0),
+    "silver": ((0.82, 0.84, 0.86, 1.0), 1.0, 0.18, 0.0),
+    "metal": ((0.65, 0.68, 0.72, 1.0), 1.0, 0.25, 0.0),
+    "copper": ((0.85, 0.42, 0.24, 1.0), 1.0, 0.24, 0.0),
+    "glass": ((0.95, 0.98, 1.0, 1.0), 0.0, 0.05, 1.0),
+}
+
+_VOICE_ALIASES = {
+    "add cube": ("mesh.primitive_cube_add", {}),
+    "add box": ("mesh.primitive_cube_add", {}),
+    "add sphere": ("mesh.primitive_uv_sphere_add", {}),
+    "add uv sphere": ("mesh.primitive_uv_sphere_add", {}),
+    "add icosphere": ("mesh.primitive_ico_sphere_add", {}),
+    "add ico sphere": ("mesh.primitive_ico_sphere_add", {}),
+    "add cylinder": ("mesh.primitive_cylinder_add", {}),
+    "add pipe": ("mesh.primitive_cylinder_add", {}),
+    "add rod": ("mesh.primitive_cylinder_add", {}),
+    "add plane": ("mesh.primitive_plane_add", {}),
+    "add cone": ("mesh.primitive_cone_add", {}),
+    "add torus": ("mesh.primitive_torus_add", {}),
+    "add circle": ("mesh.primitive_circle_add", {}),
+    "add monkey": ("mesh.primitive_monkey_add", {}),
+    "add suzanne": ("mesh.primitive_monkey_add", {}),
+    "add grid": ("mesh.primitive_grid_add", {}),
+    "add light": ("object.light_add", {"type": "POINT"}),
+    "add sun": ("object.light_add", {"type": "SUN"}),
+    "add area light": ("object.light_add", {"type": "AREA"}),
+    "add camera": ("object.camera_add", {}),
+    "add empty": ("object.empty_add", {}),
+    "add text": ("object.text_add", {}),
+    "add menu": ("wm.call_menu", {"name": "VIEW3D_MT_add"}),
+    "undo": ("ed.undo", {}),
+    "redo": ("ed.redo", {}),
+    "save": ("wm.save_mainfile", {}),
+    "delete": ("object.delete", {"use_global": False}),
+    "duplicate": ("object.duplicate", {"linked": False}),
+    "shade smooth": ("object.shade_smooth", {}),
+    "smooth shading": ("object.shade_smooth", {}),
+    "shade flat": ("object.shade_flat", {}),
+    "flat shading": ("object.shade_flat", {}),
+    "subdivide": ("mesh.subdivide", {}),
+    "spin": ("mesh.spin", {}),
+    "extrude": ("mesh.extrude_region_move", {}),
+    "inset": ("mesh.inset", {}),
+    "bevel": ("mesh.bevel", {}),
+    "fill": ("mesh.edge_face_add", {}),
+    "fill face": ("mesh.edge_face_add", {}),
+    "grid fill": ("mesh.fill_grid", {}),
+    "poke": ("mesh.poke", {}),
+    "triangulate": ("mesh.quads_convert_to_tris", {}),
+    "quads": ("mesh.tris_convert_to_quads", {}),
+    "merge by distance": ("mesh.remove_doubles", {}),
+    "bridge edge loops": ("mesh.bridge_edge_loops", {}),
+    "bridge": ("mesh.bridge_edge_loops", {}),
+    "recalculate normals": ("mesh.normals_make_consistent", {"inside": False}),
+    "flip normals": ("mesh.flip_normals", {}),
+    "select linked": ("mesh.select_linked", {}),
+    "select path": ("mesh.shortest_path_select", {}),
+    "shortest path": ("mesh.shortest_path_select", {}),
+    "unwrap": ("uv.unwrap", {}),
+    "smart uv project": ("uv.smart_project", {}),
+    "join": ("object.join", {}),
+    "origin to geometry": ("object.origin_set", {"type": "ORIGIN_GEOMETRY"}),
+    "origin to cursor": ("object.origin_set", {"type": "ORIGIN_CURSOR"}),
+    "apply scale": ("object.transform_apply", {"location": False, "rotation": False, "scale": True}),
+    "apply rotation": ("object.transform_apply", {"location": False, "rotation": True, "scale": False}),
+    "apply all": ("object.transform_apply", {"location": True, "rotation": True, "scale": True}),
+    "reset scale": ("object.scale_clear", {}),
+    "clear scale": ("object.scale_clear", {}),
+    "reset rotation": ("object.rotation_clear", {}),
+    "clear rotation": ("object.rotation_clear", {}),
+    "reset location": ("object.location_clear", {}),
+    "clear location": ("object.location_clear", {}),
+    "top view": ("view3d.view_axis", {"type": "TOP"}),
+    "bottom view": ("view3d.view_axis", {"type": "BOTTOM"}),
+    "front view": ("view3d.view_axis", {"type": "FRONT"}),
+    "back view": ("view3d.view_axis", {"type": "BACK"}),
+    "right view": ("view3d.view_axis", {"type": "RIGHT"}),
+    "side view": ("view3d.view_axis", {"type": "RIGHT"}),
+    "left view": ("view3d.view_axis", {"type": "LEFT"}),
+    "camera view": ("view3d.view_camera", {}),
+    "focus": ("view3d.view_selected", {}),
+    "frame selected": ("view3d.view_selected", {}),
+    "aim": ("view3d.view_selected", {}),
+    "frame all": ("view3d.view_all", {}),
+    "view all": ("view3d.view_all", {}),
+    "home": ("view3d.view_all", {}),
+    "isolate": ("view3d.localview", {}),
+    "local view": ("view3d.localview", {}),
+    "ortho": ("view3d.view_persportho", {}),
+    "perspective": ("view3d.view_persportho", {}),
+    "zoom in": ("view3d.zoom", {"delta": 4}),
+    "zoom out": ("view3d.zoom", {"delta": -4}),
+    "play": ("screen.animation_play", {}),
+    "pause": ("screen.animation_play", {}),
+    "search": ("wm.search_menu", {}),
+    "rename": ("wm.call_panel", {"name": "TOPBAR_PT_name", "keep_open": False}),
+    "render image": ("render.render", {"use_viewport": True}),
+    "preferences": ("screen.userpref_show", {}),
+    "open preferences": ("screen.userpref_show", {}),
+    "settings": ("screen.userpref_show", {}),
+    "file menu": ("wm.call_menu", {"name": "TOPBAR_MT_file"}),
+    "edit menu": ("wm.call_menu", {"name": "TOPBAR_MT_edit"}),
+    "render menu": ("wm.call_menu", {"name": "TOPBAR_MT_render"}),
+}
 
 
 def _tmp_file(name):
-    return os.path.join(_resolve_bridge_dir(), name)
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    return os.path.join(tmp, name)
 
 
 def _write_status(msg):
     try:
-        path = _tmp_file("bf_status.txt")
-        tmp_path = path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            f.write(str(msg)[:300])
-        os.replace(tmp_path, path)
+        with open(_tmp_file("bf_cmd_status.txt"), "w", encoding="utf-8") as f:
+            f.write(str(msg or ""))
     except Exception:
         pass
 
 
-def _emit_step_ack(step_id, batch_id, obj_name, cmd, ok, msg, recipe_len=0):
+def _load_custom_aliases():
+    global _CUSTOM_ALIASES_CACHE, _CUSTOM_ALIASES_MTIME
+    path = "/sdcard/Download/bf_voice_aliases.json"
+    if not os.path.isfile(path):
+        return {}
     try:
-        path = _tmp_file("bf_step_ack.jsonl")
-        payload = {
-            "step_id": int(step_id) if step_id is not None else -1,
-            "batch_id": str(batch_id or ""),
-            "obj_name": str(obj_name or ""),
-            "cmd": str(cmd or ""),
-            "ok": bool(ok),
-            "msg": str(msg or "")[:180],
-            "recipe_len": int(recipe_len),
-            "ts": int(time.time() * 1000),
-        }
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        mt = os.path.getmtime(path)
+        if _CUSTOM_ALIASES_CACHE is None or mt != _CUSTOM_ALIASES_MTIME:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                _CUSTOM_ALIASES_CACHE = {str(k).strip().lower(): str(v).strip() for k, v in data.items()}
+                _CUSTOM_ALIASES_MTIME = mt
+    except Exception:
+        return {}
+    return _CUSTOM_ALIASES_CACHE or {}
+
+
+def _get_target_override():
+    wm = getattr(bpy.context, "window_manager", None)
+    if not wm:
+        return None
+    fallback = None
+    for win in wm.windows:
+        scr = win.screen
+        if not scr:
+            continue
+        for area in scr.areas:
+            region = next((r for r in area.regions if r.type == "WINDOW"), None)
+            if region is None:
+                continue
+            ov = {"window": win, "screen": scr, "area": area, "region": region}
+            if area.type == "VIEW_3D":
+                return ov
+            if fallback is None:
+                fallback = ov
+    return fallback
+
+
+def _track_active_object(ctx):
+    obj = getattr(ctx, "active_object", None)
+    if obj is not None:
+        cur = obj.name
+        if cur != _STATE["last_object_name"]:
+            if _STATE["last_object_name"]:
+                _STATE["prev_object_name"] = _STATE["last_object_name"]
+            _STATE["last_object_name"] = cur
+
+
+def _push_nav(kind, value):
+    hist = _STATE["nav_history"]
+    entry = (kind, value)
+    if not hist or hist[-1] != entry:
+        hist.append(entry)
+        if len(hist) > 12:
+            hist.pop(0)
+
+
+def _ensure_edit_mode(ctx):
+    if ctx.mode == "EDIT_MESH":
+        return True
+    obj = ctx.active_object
+    if obj and obj.type == "MESH":
+        try:
+            _push_nav("mode", "OBJECT")
+            bpy.ops.object.mode_set(mode="EDIT")
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def _set_tool(tool_id):
+    if not tool_id:
+        return False
+    try:
+        bpy.ops.wm.tool_set_by_id(name=tool_id)
+        return True
+    except Exception:
+        return False
+
+
+def _push_undo(msg):
+    if _BATCH_STATE["active"]:
+        return
+    try:
+        bpy.ops.ed.undo_push(message=msg)
     except Exception:
         pass
 
 
-def _save_recipes_disk():
+def _ensure_selection(ctx):
+    if ctx.mode == "OBJECT":
+        if not ctx.selected_objects and ctx.active_object is not None:
+            try:
+                ctx.active_object.select_set(True)
+            except Exception:
+                pass
+
+
+def _world_bbox(obj):
+    pts = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
+    xs = [p.x for p in pts]
+    ys = [p.y for p in pts]
+    zs = [p.z for p in pts]
+    return Vector((min(xs), min(ys), min(zs))), Vector((max(xs), max(ys), max(zs)))
+
+
+def _resolve_op(idname):
+    if not idname or "." not in idname:
+        return None
+    mod_name, op_name = idname.split(".", 1)
+    mod = getattr(bpy.ops, mod_name, None)
+    if mod is None:
+        return None
+    return getattr(mod, op_name, None)
+
+
+def _extract_kmi_props(kmi):
+    props = {}
+    kmi_props = getattr(kmi, "properties", None)
+    if kmi_props is None:
+        return props
     try:
-        path = _tmp_file("bf_recipes.json")
-        tmp_path = path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(_RECIPES_CACHE, f, ensure_ascii=False)
-        os.replace(tmp_path, path)
+        for prop in kmi_props.bl_rna.properties:
+            pid = prop.identifier
+            if pid == "rna_type" or prop.is_readonly:
+                continue
+            if kmi_props.is_property_set(pid):
+                val = getattr(kmi_props, pid)
+                if isinstance(val, (bool, int, float, str)):
+                    props[pid] = val
+                elif hasattr(val, "__len__") and not isinstance(val, (str, bytes)):
+                    try:
+                        props[pid] = tuple(val)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return props
+
+
+def _invoke_operator(idname, props=None):
+    op = _resolve_op(idname)
+    if op is None:
+        return False, ""
+    kwargs = dict(props or {})
+    try:
+        if not op.poll():
+            return False, ""
     except Exception:
         pass
 
-
-def _record_recipe_step(obj, cmd_text, step_id=-1):
-    if obj is None or not cmd_text:
-        return 0
+    label = idname.split(".", 1)[-1].replace("_", " ").title()
     try:
-        raw = obj.get("bf_recipe_json", "[]")
-        steps = json.loads(raw) if isinstance(raw, str) else []
-        if not isinstance(steps, list):
-            steps = []
-    except Exception:
-        steps = []
-    steps.append({
-        "step_id": int(step_id) if step_id is not None else -1,
-        "cmd": str(cmd_text).strip(),
-    })
-    try:
-        obj["bf_recipe_json"] = json.dumps(steps, ensure_ascii=False)
+        rna = op.get_rna_type()
+        if rna and getattr(rna, "name", ""):
+            label = rna.name
     except Exception:
         pass
-    _RECIPES_CACHE[obj.name] = steps
-    return len(steps)
+
+    try:
+        res = op("INVOKE_DEFAULT", **kwargs)
+        if res != {"CANCELLED"}:
+            return True, label
+    except Exception:
+        pass
+    try:
+        res = op("EXEC_DEFAULT", **kwargs)
+        if res != {"CANCELLED"}:
+            return True, label
+    except Exception:
+        pass
+    return False, ""
+
+
+def _build_operator_index():
+    global _OP_INDEX
+    if _OP_INDEX is not None:
+        return _OP_INDEX
+    entries = []
+    seen = set()
+    for mod_name in _OP_MODULES:
+        mod = getattr(bpy.ops, mod_name, None)
+        if mod is None:
+            continue
+        for op_name in dir(mod):
+            if op_name.startswith("_"):
+                continue
+            idname = f"{mod_name}.{op_name}"
+            if idname in seen:
+                continue
+            seen.add(idname)
+            try:
+                op = getattr(mod, op_name)
+                rna = op.get_rna_type()
+                label = (getattr(rna, "name", "") or op_name.replace("_", " ")).strip()
+            except Exception:
+                label = op_name.replace("_", " ").strip()
+            norm_label = re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
+            norm_op = re.sub(r"[^a-z0-9]+", " ", op_name.lower()).strip()
+            if norm_label:
+                entries.append((norm_label, norm_op, idname, label, mod_name))
+    _OP_INDEX = entries
+    print(f"[BFBridge V16] Indexed {len(entries)} REAL Blender operators.")
+    return _OP_INDEX
 
 
 # ==============================================================================
-# LAYER 1: TELUGU BRIDGE + FUZZY TYPO AUTO-FIX NORMALIZER
+# LAYER 3: LIVE BLENDER RNA MODIFIER & PROPERTY ENGINE
+# ==============================================================================
+def _set_rna_property(target, prop_query, raw_value):
+    if target is None or not hasattr(target, "bl_rna"):
+        return False, ""
+    pq = re.sub(r"[^a-z0-9]+", " ", str(prop_query).lower()).strip()
+    mapped = _RNA_PROP_ALIASES.get(pq, pq.replace(" ", "_"))
+    props = target.bl_rna.properties
+
+    chosen_prop = None
+    if mapped in props and not props[mapped].is_readonly:
+        chosen_prop = props[mapped]
+    else:
+        for p in props:
+            if p.identifier == "rna_type" or p.is_readonly:
+                continue
+            pname = re.sub(r"[^a-z0-9]+", " ", (p.name or "").lower()).strip()
+            pid = p.identifier.replace("_", " ")
+            if pq == pname or pq == pid or mapped == p.identifier:
+                chosen_prop = p
+                break
+        if chosen_prop is None:
+            for p in props:
+                if p.identifier == "rna_type" or p.is_readonly:
+                    continue
+                pname = re.sub(r"[^a-z0-9]+", " ", (p.name or "").lower()).strip()
+                if pq and (pq in pname or pq in p.identifier):
+                    chosen_prop = p
+                    break
+
+    if chosen_prop is None:
+        return False, ""
+
+    pid = chosen_prop.identifier
+    ptype = chosen_prop.type
+    try:
+        if ptype == "FLOAT":
+            val = float(raw_value)
+            setattr(target, pid, val)
+            return True, f"{chosen_prop.name}: {val:g}"
+        if ptype == "INT":
+            val = int(round(float(raw_value)))
+            setattr(target, pid, val)
+            return True, f"{chosen_prop.name}: {val}"
+        if ptype == "BOOLEAN":
+            s = str(raw_value).lower().strip()
+            val = s in ("1", "true", "on", "yes", "enable", "enabled")
+            setattr(target, pid, val)
+            return True, f"{chosen_prop.name}: {'On' if val else 'Off'}"
+        if ptype == "ENUM":
+            s = re.sub(r"[^a-z0-9]+", " ", str(raw_value).lower()).strip()
+            for item in chosen_prop.enum_items:
+                if s in item.identifier.lower() or s in item.name.lower():
+                    setattr(target, pid, item.identifier)
+                    return True, f"{chosen_prop.name}: {item.name}"
+    except Exception:
+        return False, ""
+    return False, ""
+
+
+def _get_active_modifier(ctx):
+    obj = getattr(ctx, "active_object", None)
+    if obj is None or not obj.modifiers:
+        return None
+    name = _STATE.get("active_mod_name", "")
+    if name and name in obj.modifiers:
+        return obj.modifiers[name]
+    return obj.modifiers[-1]
+
+
+def _apply_inline_modifier_params(mod, text):
+    """Parse inline modifier parameters like 'width 0.2 segments 4 shape 0.7 mirror x gap 2'."""
+    applied = []
+    # Axis toggles for Mirror / Array
+    if mod.type == "MIRROR":
+        if re.search(r"\bx\b", text):
+            mod.use_axis = (True, False, False)
+            applied.append("X")
+        elif re.search(r"\by\b", text):
+            mod.use_axis = (False, True, False)
+            applied.append("Y")
+        elif re.search(r"\bz\b", text):
+            mod.use_axis = (False, False, True)
+            applied.append("Z")
+    elif mod.type == "ARRAY":
+        m_cnt = re.search(r"(?:array|count|copies)\s+(\d+)", text)
+        if m_cnt:
+            mod.count = max(1, int(m_cnt.group(1)))
+            applied.append(f"x{mod.count}")
+        m_gap = re.search(r"(?:gap|offset|spacing|distance)\s+(-?\d+(?:\.\d+)?)", text)
+        gap_val = float(m_gap.group(1)) if m_gap else 1.2
+        if re.search(r"\by\b", text):
+            mod.relative_offset_displace = (0.0, gap_val, 0.0)
+            applied.append(f"Y:{gap_val:g}")
+        elif re.search(r"\bz\b", text):
+            mod.relative_offset_displace = (0.0, 0.0, gap_val)
+            applied.append(f"Z:{gap_val:g}")
+        elif m_gap or re.search(r"\bx\b", text):
+            mod.relative_offset_displace = (gap_val, 0.0, 0.0)
+            applied.append(f"X:{gap_val:g}")
+
+    # Named numeric parameters ("segments 4", "width 0.2", "shape 0.7", "levels 2", "thickness 0.05")
+    for m in re.finditer(r"\b(segments?|width|amount|shape|curve|profile|levels?|thickness|count|ratio|factor|iterations|angle)\s+(-?\d+(?:\.\d+)?)", text):
+        ok, lbl = _set_rna_property(mod, m.group(1), m.group(2))
+        if ok:
+            applied.append(lbl)
+
+    # Leading bare number right after modifier name ("add bevel 0.2", "add subdivision 2", "add solidify 0.05")
+    if not applied:
+        m_bare = re.search(r"(?:bevel|subdivision|subsurf|subdiv|solidify|thickness|smooth|decimate|wireframe)\s+(?:modifier\s+)?(-?\d+(?:\.\d+)?)", text)
+        if m_bare:
+            num = float(m_bare.group(1))
+            if mod.type == "BEVEL":
+                mod.width = abs(num)
+                applied.append(f"Width {abs(num):g}")
+            elif mod.type == "SUBSURF":
+                lvl = max(1, min(5, int(round(abs(num)))))
+                mod.levels = lvl
+                mod.render_levels = lvl
+                applied.append(f"Lvl {lvl}")
+            elif mod.type == "SOLIDIFY":
+                mod.thickness = num
+                applied.append(f"Thick {num:g}")
+            elif mod.type == "DECIMATE":
+                mod.ratio = max(0.05, min(1.0, abs(num)))
+                applied.append(f"Ratio {mod.ratio:g}")
+            elif mod.type == "WIREFRAME":
+                mod.thickness = abs(num)
+                applied.append(f"Thick {abs(num):g}")
+
+    if "vertices" in text or "vertex" in text:
+        if mod.type == "BEVEL":
+            mod.affect = "VERTICES"
+            applied.append("Vertices")
+    return applied
+
+
+def _exec_modifier_command(ctx, q_clean):
+    obj = getattr(ctx, "active_object", None)
+    if obj is None:
+        return False, ""
+
+    # Apply / Remove active modifier
+    if q_clean in ("apply modifier", "apply bevel", "apply mirror", "apply subdivision", "apply solidify", "apply array"):
+        mod = _get_active_modifier(ctx)
+        if mod is None:
+            return False, ""
+        mname = mod.name
+        try:
+            if ctx.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+            bpy.ops.object.modifier_apply(modifier=mname)
+            _push_undo(f"Apply {mname}")
+            return True, f"Applied {mname}"
+        except Exception:
+            return False, ""
+
+    if q_clean in ("remove modifier", "delete modifier", "clear modifier"):
+        mod = _get_active_modifier(ctx)
+        if mod is None:
+            return False, ""
+        mname = mod.name
+        obj.modifiers.remove(mod)
+        _push_undo(f"Remove {mname}")
+        return True, f"Removed {mname}"
+
+    # Add modifier (e.g. "add bevel 0.2 segments 4 shape 0.7", "add mirror x", "add subdivision 2")
+    if re.search(r"\b(add|put|create|make)\b", q_clean) and (
+        "modifier" in q_clean or any(re.search(rf"\b{k}\b", q_clean) for k in _MODIFIER_MAP)
+    ):
+        for kw, mtype in _MODIFIER_MAP.items():
+            if re.search(rf"\b{re.escape(kw)}\b", q_clean):
+                # Avoid colliding with "add curve" or Edit-mode plain "bevel" unless modifier/params given
+                if kw == "curve" and "modifier" not in q_clean:
+                    continue
+                mod = obj.modifiers.new(name=kw.title(), type=mtype)
+                if kw == "bend":
+                    mod.deform_method = "BEND"
+                elif kw == "twist":
+                    mod.deform_method = "TWIST"
+                _STATE["active_mod_name"] = mod.name
+                _STATE["active_target_kind"] = "modifier"
+                applied = _apply_inline_modifier_params(mod, q_clean)
+                _push_undo(f"Add {mod.name}")
+                extra = (" (" + ", ".join(applied) + ")") if applied else ""
+                return True, f"{mod.name}{extra}"
+
+    # Follow-up RNA property adjustments on active modifier ("segments 4", "width 0.15", "shape 0.7")
+    mod = _get_active_modifier(ctx)
+    if mod is not None:
+        m_prop = re.match(
+            r"^(?:set\s+|change\s+|make\s+)?([a-z][a-z ]{1,20}?)\s+(?:to\s+)?(-?\d+(?:\.\d+)?|on|off|true|false|vertices|edges)$",
+            q_clean,
+        )
+        if m_prop:
+            pname = m_prop.group(1).strip()
+            pval = m_prop.group(2).strip()
+            if pname in _RNA_PROP_ALIASES or pname in ("width", "segments", "profile", "levels", "thickness", "count", "offset", "affect"):
+                ok, lbl = _set_rna_property(mod, pname, pval)
+                if ok:
+                    if mod.type == "SUBSURF" and pname in ("level", "levels"):
+                        try:
+                            mod.render_levels = mod.levels
+                        except Exception:
+                            pass
+                    _push_undo(f"{mod.name} {lbl}")
+                    return True, f"{mod.name} {lbl}"
+
+    return False, ""
+
+
+# ==============================================================================
+# LAYER 4: WORKSPACES, PROPERTIES TABS, GO BACK, OBJECTS & COLLECTIONS
+# ==============================================================================
+def _exec_navigation_or_scene(ctx, area, q_clean):
+    # 1. Close Preferences / Go Back
+    if q_clean in ("close preferences", "exit preferences", "back to 3d", "back to view", "go back", "back"):
+        wm = getattr(bpy.context, "window_manager", None)
+        if wm:
+            for win in wm.windows:
+                scr = getattr(win, "screen", None)
+                if scr and len(scr.areas) == 1 and scr.areas[0].type in ("PREFERENCES", "FILE_BROWSER"):
+                    try:
+                        bpy.ops.screen.back_to_previous()
+                        return True, "Back to 3D View"
+                    except Exception:
+                        try:
+                            scr.areas[0].type = "VIEW_3D"
+                            return True, "Back to 3D View"
+                        except Exception:
+                            pass
+        if _STATE["nav_history"]:
+            kind, prev_val = _STATE["nav_history"].pop()
+            if kind == "workspace" and prev_val in bpy.data.workspaces:
+                ctx.window.workspace = bpy.data.workspaces[prev_val]
+                return True, f"Back: {prev_val}"
+            if kind == "prop_tab":
+                for a in ctx.screen.areas:
+                    if a.type == "PROPERTIES":
+                        try:
+                            a.spaces.active.context = prev_val
+                            return True, f"Back: {prev_val.title()}"
+                        except Exception:
+                            pass
+            if kind == "mode" and ctx.active_object:
+                try:
+                    bpy.ops.object.mode_set(mode=prev_val)
+                    return True, f"Back: {prev_val.title()}"
+                except Exception:
+                    pass
+        if ctx.mode == "EDIT_MESH":
+            try:
+                bpy.ops.object.mode_set(mode="OBJECT")
+                return True, "Object Mode"
+            except Exception:
+                pass
+        return False, ""
+
+    # 2. Switch Workspace Tabs ("Modeling", "UV Editing", "Shading", "Scripting", "Layout"...)
+    ws_q = re.sub(r"^(?:go to|open|switch to|show)\s+", "", q_clean)
+    ws_q = re.sub(r"\s+(?:tab|workspace|mode)$", "", ws_q).strip()
+    if ws_q in _WORKSPACE_ALIASES:
+        # Don't hijack "shading" if user meant Shading Pie; allow "shading tab" or "go to shading"
+        if ws_q != "shading" or ("tab" in q_clean or "workspace" in q_clean or "go to" in q_clean or "switch" in q_clean):
+            target_ws = _WORKSPACE_ALIASES[ws_q]
+            if target_ws in bpy.data.workspaces:
+                _push_nav("workspace", ctx.window.workspace.name)
+                ctx.window.workspace = bpy.data.workspaces[target_ws]
+                return True, f"Tab: {target_ws}"
+
+    # 3. Switch Properties Tabs ("Go to modifiers", "Open materials", "Go to render", "Go to world")
+    if re.match(r"^(?:go to|open|show|switch to)\s+", q_clean) or q_clean.endswith(" tab"):
+        tab_q = re.sub(r"^(?:go to|open|show|switch to)\s+", "", q_clean)
+        tab_q = re.sub(r"\s+(?:tab|panel|properties|settings)$", "", tab_q).strip()
+        if tab_q in _PROP_TABS:
+            target_ctx = _PROP_TABS[tab_q]
+            for a in ctx.screen.areas:
+                if a.type == "PROPERTIES" and a.spaces.active:
+                    try:
+                        _push_nav("prop_tab", a.spaces.active.context)
+                        a.spaces.active.context = target_ctx
+                        a.tag_redraw()
+                        return True, f"Props: {tab_q.title()}"
+                    except Exception:
+                        pass
+
+    # 4. Collection Creation / Move ("create collection 1", "make it collection 1", "move to collection room")
+    m_col = re.search(r"\b(?:create|make|new|move to|put in|add to)\s+(?:it\s+|a\s+)?collection(?:\s+(?:named|name|called))?\s+([a-z0-9 _-]+)$", q_clean)
+    if m_col:
+        cname = m_col.group(1).strip().title()
+        if cname:
+            col = bpy.data.collections.get(cname)
+            if col is None:
+                col = bpy.data.collections.new(cname)
+                ctx.scene.collection.children.link(col)
+            _ensure_selection(ctx)
+            moved = 0
+            for obj in list(ctx.selected_objects):
+                for old_col in list(obj.users_collection):
+                    old_col.objects.unlink(obj)
+                if obj.name not in col.objects:
+                    col.objects.link(obj)
+                    moved += 1
+            _push_undo(f"Collection {cname}")
+            return True, f"Collection '{cname}' ({moved})"
+
+    # 5. Select Scene Objects by Name ("select cube", "select cube and light", "select camera")
+    if q_clean.startswith("select ") and not any(
+        w in q_clean for w in (
+            "all", "none", "invert", "linked", "bottom", "top", "left", "right",
+            "front", "back", "below", "above", "hole", "holes", "diagonal", "cross",
+            "last", "first", "path", "edge", "face", "vertex", "ring", "loop", "box", "tool"
+        )
+    ):
+        target_str = q_clean[len("select "):].strip()
+        parts = [p.strip() for p in re.split(r"\s+and\s+|\s*,\s*", target_str) if p.strip()]
+        if parts and ctx.mode == "OBJECT":
+            matched = []
+            for p in parts:
+                p_low = p.lower()
+                for obj in ctx.scene.objects:
+                    oname = obj.name.lower()
+                    if oname == p_low or oname.startswith(p_low):
+                        if obj not in matched:
+                            matched.append(obj)
+                            break
+            if matched:
+                bpy.ops.object.select_all(action="DESELECT")
+                for obj in matched:
+                    obj.select_set(True)
+                ctx.view_layer.objects.active = matched[-1]
+                _track_active_object(ctx)
+                names = ", ".join(o.name for o in matched[:3])
+                return True, f"Selected {names}"
+
+    # 6. Reset All (rescues zoomed-out or distorted object completely!)
+    if q_clean in ("reset all", "reset object", "fix zoom", "reset view"):
+        _ensure_selection(ctx)
+        if ctx.mode == "OBJECT" and ctx.selected_objects:
+            bpy.ops.object.scale_clear()
+            bpy.ops.object.rotation_clear()
+            bpy.ops.object.location_clear()
+            _push_undo("Reset All")
+        try:
+            bpy.ops.view3d.view_selected()
+        except Exception:
+            try:
+                bpy.ops.view3d.view_all()
+            except Exception:
+                pass
+        return True, "Reset All + Focus"
+
+    return False, ""
+
+
+# ==============================================================================
+# LAYER 5: RELATIVE MODELING, BOUNDING-BOX ALIGNMENT, SHAPE INTENTS, BMESH SMART SELECT
+# ==============================================================================
+def _exec_relative_and_alignment(ctx, q_clean):
+    obj = getattr(ctx, "active_object", None)
+    if obj is None:
+        return False, ""
+
+    # Repeat last relative step ("more" / "again")
+    if q_clean in ("more", "again", "one more", "do it again") and _STATE["last_relative_cmd"]:
+        q_clean = _STATE["last_relative_cmd"]
+
+    # 1. Exact Dimensions ("size 4 by 2 by 0.2" / "dimensions 5 by 3 by 0.1")
+    m_sz = re.search(r"\b(?:size|dimensions?)\s+(\d+(?:\.\d+)?)\s+(?:by|x)\s+(\d+(?:\.\d+)?)(?:\s+(?:by|x)\s+(\d+(?:\.\d+)?))?", q_clean)
+    if m_sz and ctx.mode == "OBJECT":
+        dx = max(0.01, float(m_sz.group(1)))
+        dy = max(0.01, float(m_sz.group(2)))
+        dz = max(0.01, float(m_sz.group(3))) if m_sz.group(3) else obj.dimensions.z
+        obj.dimensions = (dx, dy, dz)
+        _push_undo(f"Size {dx:g}x{dy:g}x{dz:g}")
+        return True, f"Size {dx:g}x{dy:g}x{dz:g}"
+
+    # 2. Relative Sizing (Zero numbers needed — perfect for visual modeling!)
+    step = 1.55 if ("much" in q_clean or "very" in q_clean or "way" in q_clean) else (
+        1.12 if ("little" in q_clean or "bit" in q_clean or "slightly" in q_clean) else 1.28
+    )
+    inv = 1.0 / step
+    rel_map = {
+        "thinner": (inv, inv, 1.0),
+        "slimmer": (inv, inv, 1.0),
+        "narrower": (inv, 1.0, 1.0),
+        "thicker": (step, step, 1.0),
+        "fatter": (step, step, 1.0),
+        "wider": (step, 1.0, 1.0),
+        "longer": (step, 1.0, 1.0),
+        "taller": (1.0, 1.0, step),
+        "higher": (1.0, 1.0, step),
+        "shorter": (1.0, 1.0, inv),
+        "flatter": (1.0, 1.0, inv),
+        "bigger": (step, step, step),
+        "larger": (step, step, step),
+        "smaller": (inv, inv, inv),
+    }
+    for kw, vec in rel_map.items():
+        if re.search(rf"\b{kw}\b", q_clean):
+            _ensure_selection(ctx)
+            try:
+                bpy.ops.transform.resize(value=vec)
+            except Exception:
+                obj.scale.x *= vec[0]
+                obj.scale.y *= vec[1]
+                obj.scale.z *= vec[2]
+            _STATE["last_relative_cmd"] = q_clean
+            _push_undo(f"Make {kw}")
+            return True, f"{kw.title()}"
+
+    # 3. Bounding-Box Placement & Alignment (Parent-Relative Math!)
+    if ctx.mode == "OBJECT":
+        if q_clean in ("put on floor", "drop to floor", "snap to floor", "on floor", "place on floor"):
+            bmin, _ = _world_bbox(obj)
+            obj.location.z -= bmin.z
+            _push_undo("Put on Floor")
+            return True, "On Floor (Z=0)"
+
+        if q_clean in ("center object", "center", "move to center", "center all"):
+            obj.location = (0.0, 0.0, obj.location.z)
+            _push_undo("Center Object")
+            return True, "Centered XY"
+
+        # Find reference/parent object (second selected object, or previously active object)
+        ref = None
+        for o in ctx.selected_objects:
+            if o != obj:
+                ref = o
+                break
+        if ref is None and _STATE["prev_object_name"] in bpy.data.objects:
+            cand = bpy.data.objects[_STATE["prev_object_name"]]
+            if cand != obj:
+                ref = cand
+
+        if ref is not None:
+            omin, omax = _world_bbox(obj)
+            rmin, rmax = _world_bbox(ref)
+            if any(p in q_clean for p in ("snap under", "put under", "place under", "move under")):
+                obj.location.z += (rmin.z - omax.z)
+                _push_undo(f"Snap under {ref.name}")
+                return True, f"Under {ref.name}"
+            if any(p in q_clean for p in ("snap on top", "put on top", "place on top", "move on top")):
+                obj.location.z += (rmax.z - omin.z)
+                _push_undo(f"On top of {ref.name}")
+                return True, f"On Top of {ref.name}"
+            if "corner" in q_clean:
+                half_x = (omax.x - omin.x) * 0.5
+                half_y = (omax.y - omin.y) * 0.5
+                inset_x = half_x + (rmax.x - rmin.x) * 0.04
+                inset_y = half_y + (rmax.y - rmin.y) * 0.04
+                if "4 corners" in q_clean or "four corners" in q_clean or "all corners" in q_clean:
+                    corners = [
+                        (rmin.x + inset_x, rmin.y + inset_y),
+                        (rmax.x - inset_x, rmin.y + inset_y),
+                        (rmin.x + inset_x, rmax.y - inset_y),
+                        (rmax.x - inset_x, rmax.y - inset_y),
+                    ]
+                    obj.location.x, obj.location.y = corners[0]
+                    for cx_p, cy_p in corners[1:]:
+                        dup = obj.copy()
+                        dup.data = obj.data.copy()
+                        dup.location.x = cx_p
+                        dup.location.y = cy_p
+                        for col in obj.users_collection:
+                            col.objects.link(dup)
+                    _push_undo("Mirror 4 Corners")
+                    return True, "Copied to 4 Corners"
+                tx = rmin.x + inset_x if "left" in q_clean else (rmax.x - inset_x if "right" in q_clean else obj.location.x)
+                ty = rmin.y + inset_y if "front" in q_clean else (rmax.y - inset_y if "back" in q_clean else obj.location.y)
+                obj.location.x = tx
+                obj.location.y = ty
+                _push_undo("Move to Corner")
+                return True, "Moved to Corner"
+
+    return False, ""
+
+
+def _exec_plain_english_shape_and_color(ctx, q_clean):
+    obj = getattr(ctx, "active_object", None)
+
+    # 1. Quick Materials & Colors ("color red", "make it gold", "make it glass", "wood material")
+    for cname, (rgba, metallic, rough, trans) in _COLOR_PRESETS.items():
+        if re.search(rf"\b(?:color|colour|material|make it|paint|set)\s+(?:it\s+)?{cname}\b", q_clean) or q_clean == f"{cname} material":
+            if obj is not None and obj.type in ("MESH", "CURVE", "SURFACE", "FONT"):
+                mat_name = f"BF_{cname.title()}"
+                mat = bpy.data.materials.get(mat_name)
+                if mat is None:
+                    mat = bpy.data.materials.new(name=mat_name)
+                    mat.use_nodes = True
+                    bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+                    if bsdf is not None:
+                        bsdf.inputs["Base Color"].default_value = rgba
+                        bsdf.inputs["Metallic"].default_value = metallic
+                        bsdf.inputs["Roughness"].default_value = rough
+                        if trans > 0.0 and "Transmission Weight" in bsdf.inputs:
+                            bsdf.inputs["Transmission Weight"].default_value = trans
+                if obj.data.materials:
+                    obj.data.materials[0] = mat
+                else:
+                    obj.data.materials.append(mat)
+                _STATE["active_target_kind"] = "material"
+                _push_undo(f"Material {cname.title()}")
+                return True, f"Material: {cname.title()}"
+
+    # 2. Plain-English Geometry Shape Intents!
+    if any(p in q_clean for p in ("make it round", "make round", "spherical", "make it sphere", "make sphere", "to sphere", "round it")):
+        _ensure_edit_mode(ctx)
+        try:
+            bpy.ops.transform.tosphere(value=1.0)
+            _push_undo("To Sphere (Round)")
+            return True, "Rounded (To Sphere)"
+        except Exception:
+            pass
+
+    if any(p in q_clean for p in ("round edges", "round the edges", "smooth corners", "round corners")):
+        if obj is not None:
+            mod = obj.modifiers.new(name="Bevel", type="BEVEL")
+            mod.width = 0.08
+            mod.segments = 4
+            _STATE["active_mod_name"] = mod.name
+            _push_undo("Round Edges")
+            return True, "Rounded Edges (Bevel 4)"
+
+    if any(p in q_clean for p in ("make it flat", "flatten", "straighten")):
+        if ctx.mode == "EDIT_MESH":
+            bpy.ops.transform.resize(value=(1.0, 1.0, 0.0), constraint_axis=(False, False, True))
+            _push_undo("Flatten Z")
+            return True, "Flattened Z"
+
+    if any(p in q_clean for p in ("make it smooth", "smooth it")):
+        if ctx.mode == "EDIT_MESH":
+            bpy.ops.mesh.vertices_smooth(factor=0.5, repeat=2)
+            _push_undo("Smooth Vertices")
+            return True, "Smoothed Vertices"
+        elif obj is not None:
+            bpy.ops.object.shade_smooth()
+            return True, "Shade Smooth"
+
+    if any(p in q_clean for p in ("make it sharp", "sharp edges", "crisp")):
+        if obj is not None:
+            bpy.ops.object.shade_flat()
+            return True, "Shade Flat"
+
+    if any(p in q_clean for p in ("make it hollow", "cut a hole", "cut hole")):
+        if _ensure_edit_mode(ctx):
+            try:
+                bpy.ops.mesh.inset(thickness=0.12)
+                bpy.ops.mesh.delete(type="FACE")
+                _push_undo("Make Hollow")
+                return True, "Hollowed Selection"
+            except Exception:
+                pass
+
+    if any(p in q_clean for p in ("connect them", "join them", "merge them", "combine them")):
+        if ctx.mode == "EDIT_MESH":
+            # Try Bridge Edge Loops first (for separate loops/faces), fallback to Dissolve Faces (adjacent faces)
+            try:
+                res = bpy.ops.mesh.bridge_edge_loops()
+                if res == {"FINISHED"}:
+                    _push_undo("Bridge Edge Loops")
+                    return True, "Bridged Loops"
+            except Exception:
+                pass
+            try:
+                bpy.ops.mesh.dissolve_faces()
+                _push_undo("Join Faces")
+                return True, "Joined Faces"
+            except Exception:
+                pass
+        elif ctx.mode == "OBJECT":
+            try:
+                bpy.ops.object.join()
+                _push_undo("Join Objects")
+                return True, "Joined Objects"
+            except Exception:
+                pass
+
+    return False, ""
+
+
+def _exec_bmesh_smart_select(ctx, area, q_clean):
+    """
+    Camera-view-aware bmesh Smart Selections:
+      - "select bottom part / top part / left part / right part / front part / back part"
+      - "select below cut / above cut"
+      - "select holes / select all holes / fill all holes"
+      - "select diagonal / select cross / right corner to left corner"
+      - "select bottom 10 faces / last 2 faces / right 3 faces / top 4 edges"
+    """
+    if not any(k in q_clean for k in ("select ", "holes", "fill all holes", "diagonal", "cross")):
+        return False, ""
+
+    obj = getattr(ctx, "active_object", None)
+    if obj is None or obj.type != "MESH":
+        return False, ""
+
+    # 1. Holes detection & filling (boundary edges: len(e.link_faces) == 1)
+    if "hole" in q_clean:
+        if not _ensure_edit_mode(ctx):
+            return False, ""
+        bm = bmesh.from_edit_mesh(obj.data)
+        bm.select_flush(False)
+        for v in bm.verts: v.select = False
+        for e in bm.edges: e.select = False
+        for f in bm.faces: f.select = False
+        count = 0
+        for e in bm.edges:
+            if e.is_boundary:
+                e.select = True
+                count += 1
+        bm.select_flush(True)
+        bmesh.update_edit_mesh(obj.data)
+        if count == 0:
+            return True, "No open holes found"
+        if "grid" in q_clean:
+            try:
+                bpy.ops.mesh.fill_grid()
+                _push_undo("Grid Fill Holes")
+                return True, f"Grid Filled ({count} edges)"
+            except Exception:
+                pass
+        if "fill" in q_clean:
+            try:
+                bpy.ops.mesh.fill()
+                _push_undo("Fill Holes")
+                return True, f"Filled Holes ({count} edges)"
+            except Exception:
+                pass
+        return True, f"Selected Holes ({count} edges)"
+
+    # 2. Diagonal / Cross Face Selection using live Camera View Projection!
+    if "diagonal" in q_clean or "cross" in q_clean or ("corner" in q_clean and "to" in q_clean):
+        if not _ensure_edit_mode(ctx):
+            return False, ""
+        bm = bmesh.from_edit_mesh(obj.data)
+        if not bm.faces:
+            return False, ""
+        rv3d = area.spaces.active.region_3d if (area and area.spaces.active) else None
+        view_mat = rv3d.view_matrix if rv3d else None
+        mw = obj.matrix_world
+
+        pts2d = []
+        for f in bm.faces:
+            wco = mw @ f.calc_center_median()
+            vco = (view_mat @ wco) if view_mat else wco
+            pts2d.append((f, vco.x, vco.y))
+
+        xs = [p[1] for p in pts2d]
+        ys = [p[2] for p in pts2d]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        rx = max(1e-5, max_x - min_x)
+        ry = max(1e-5, max_y - min_y)
+
+        # Anti-diagonal (bottom-left to top-right) vs main-diagonal (top-left to bottom-right)
+        anti = ("right" in q_clean and "left" in q_clean) or ("anti" in q_clean)
+        for v in bm.verts: v.select = False
+        for e in bm.edges: e.select = False
+        for f in bm.faces: f.select = False
+
+        # Adaptive band width based on grid density
+        tol = max(0.08, 1.35 / max(3.0, math.sqrt(len(bm.faces))))
+        picked = 0
+        for f, x, y in pts2d:
+            nx = (x - min_x) / rx
+            ny = (y - min_y) / ry
+            dist = abs(nx - ny) if anti else abs(nx - (1.0 - ny))
+            if dist <= tol:
+                f.select = True
+                picked += 1
+        bm.select_flush(True)
+        bmesh.update_edit_mesh(obj.data)
+        ctx.tool_settings.mesh_select_mode = (False, False, True)
+        return True, f"Diagonal ({picked} faces)"
+
+    # 3. Directional / Counted Part Selection ("select bottom part", "select below cut", "select bottom 10 faces", "select last 2 faces")
+    m_dir = re.search(
+        r"\b(bottom|below|lower|top|above|upper|left|right|front|back|last|first)\b(?:\s+(?:cut|part|half|section|side))?(?:\s+(\d+))?\s*(faces?|edges?|vert(?:ex|ices)|part|half)?",
+        q_clean,
+    )
+    if m_dir and q_clean.startswith("select"):
+        direction = m_dir.group(1)
+        count_m = re.search(r"\b(\d+)\b", q_clean)
+        n_pick = int(count_m.group(1)) if count_m else None
+        elem_kind = "edge" if "edge" in q_clean else ("vert" if "vert" in q_clean else "face")
+
+        if not _ensure_edit_mode(ctx):
+            return False, ""
+        bm = bmesh.from_edit_mesh(obj.data)
+        mw = obj.matrix_world
+        rv3d = area.spaces.active.region_3d if (area and area.spaces.active) else None
+        view_mat = rv3d.view_matrix if rv3d else None
+
+        elems = list(bm.edges) if elem_kind == "edge" else (list(bm.verts) if elem_kind == "vert" else list(bm.faces))
+        if not elems:
+            return False, ""
+
+        # Compute sorting key for each element
+        scored = []
+        for el in elems:
+            if elem_kind == "vert":
+                wco = mw @ el.co
+            elif elem_kind == "edge":
+                wco = mw @ ((el.verts[0].co + el.verts[1].co) * 0.5)
+            else:
+                wco = mw @ el.calc_center_median()
+            vco = (view_mat @ wco) if view_mat else wco
+            if direction in ("bottom", "below", "lower"):
+                key = wco.z
+            elif direction in ("top", "above", "upper"):
+                key = -wco.z
+            elif direction == "left":
+                key = vco.x
+            elif direction in ("right", "last"):
+                key = -vco.x
+            elif direction == "first":
+                key = vco.x
+            elif direction == "front":
+                key = wco.y
+            else:  # back
+                key = -wco.y
+            scored.append((key, wco.z, el))
+
+        scored.sort(key=lambda item: item[0])
+
+        for v in bm.verts: v.select = False
+        for e in bm.edges: e.select = False
+        for f in bm.faces: f.select = False
+
+        if n_pick is not None and n_pick > 0:
+            chosen = [el for _, _, el in scored[:n_pick]]
+        else:
+            # Split by midpoint (or last cut Z if available for below/above)
+            zs = [item[1] for item in scored]
+            mid_z = _STATE["last_cut_z"] if (_STATE["last_cut_z"] is not None and direction in ("below", "above")) else (min(zs) + max(zs)) * 0.5
+            if direction in ("bottom", "below", "lower"):
+                chosen = [el for _, z, el in scored if z <= mid_z + 1e-4]
+            elif direction in ("top", "above", "upper"):
+                chosen = [el for _, z, el in scored if z >= mid_z - 1e-4]
+            else:
+                half = max(1, len(scored) // 2)
+                chosen = [el for _, _, el in scored[:half]]
+
+        for el in chosen:
+            el.select = True
+        bm.select_flush(True)
+        bmesh.update_edit_mesh(obj.data)
+        if elem_kind == "face":
+            ctx.tool_settings.mesh_select_mode = (False, False, True)
+        elif elem_kind == "edge":
+            ctx.tool_settings.mesh_select_mode = (False, True, False)
+        else:
+            ctx.tool_settings.mesh_select_mode = (True, False, False)
+        return True, f"Selected {len(chosen)} {elem_kind}s"
+
+    return False, ""
+
+
+# ==============================================================================
+# CORE KEYMAP + TRANSFORM + NATURAL DISPATCHERS
+# ==============================================================================
+def _exec_real_keymap(ctx, area, key_raw, ctrl, shift, alt):
+    k = str(key_raw or "").strip().upper()
+    if not k:
+        return False, ""
+    if ctrl and k == "Q":
+        return True, "Ctrl+Q blocked (Safety)"
+
+    if area and area.type == "VIEW_3D":
+        if not ctrl and not shift and not alt:
+            if k in ("W", "G", "R", "S", "C"):
+                if _set_tool(_TOOL_FOR_OP[k]):
+                    return True, f"{k}: {_TOOL_FOR_OP[k].split('.')[-1].title()}"
+            if k in ("E", "I", "K") and ctx.mode == "EDIT_MESH":
+                if _set_tool(_TOOL_FOR_OP[k]):
+                    return True, f"{k}: {_TOOL_FOR_OP[k].split('.')[-1].title()}"
+            if k == "N" and area.spaces.active:
+                area.spaces.active.show_region_ui = not area.spaces.active.show_region_ui
+                return True, "Sidebar"
+            if k == "T" and area.spaces.active:
+                area.spaces.active.show_region_toolbar = not area.spaces.active.show_region_toolbar
+                return True, "Toolbar"
+        if ctrl and not shift and not alt:
+            if k == "R" and _ensure_edit_mode(ctx):
+                _set_tool("builtin.loop_cut")
+                return True, "Loop Cut"
+            if k == "B" and _ensure_edit_mode(ctx):
+                _set_tool("builtin.bevel")
+                return True, "Bevel"
+
+    bl_type = _KEY_TO_BLENDER_TYPE.get(k, k)
+    kc = getattr(ctx.window_manager.keyconfigs, "active", None)
+    if kc is None:
+        return False, ""
+
+    km_names = []
+    km_names.extend(_MODE_KEYMAPS.get(ctx.mode, []))
+    if area:
+        km_names.extend(_AREA_KEYMAPS.get(area.type, []))
+    km_names.extend(["3D View", "3D View Generic", "Window", "Screen"])
+
+    ordered = []
+    seen_km = set()
+    for nm in km_names:
+        if nm not in seen_km:
+            seen_km.add(nm)
+            ordered.append(nm)
+
+    for nm in ordered:
+        km = kc.keymaps.get(nm)
+        if km is None:
+            continue
+        for kmi in km.keymap_items:
+            if not kmi.active or kmi.type != bl_type:
+                continue
+            if bool(kmi.ctrl) != ctrl or bool(kmi.shift) != shift or bool(kmi.alt) != alt:
+                continue
+            if not kmi.idname or "." not in kmi.idname:
+                continue
+            props = _extract_kmi_props(kmi)
+            ok, lbl = _invoke_operator(kmi.idname, props)
+            if ok:
+                return True, lbl
+
+    return False, ""
+
+
+def _exec_transform(ctx, cmd):
+    op = str(cmd.get("op", "")).upper()
+    axis = str(cmd.get("axis", "")).upper()
+    val = cmd.get("value")
+    if val is None:
+        return False, ""
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return False, ""
+
+    # Safety guard: Scale 0 flattens mesh to degenerate plane & breaks viewport zoom!
+    if op == "S" and abs(num) < 1e-4:
+        return False, "Blocked Scale 0"
+
+    _ensure_selection(ctx)
+
+    if op in _TOOL_FOR_OP:
+        if op != "E" or ctx.mode == "EDIT_MESH":
+            _set_tool(_TOOL_FOR_OP[op])
+
+    cx = axis == "X"
+    cy = axis == "Y"
+    cz = axis == "Z"
+    has_axis = cx or cy or cz
+
+    if op == "S":
+        vec = (num, 1.0, 1.0) if cx else ((1.0, num, 1.0) if cy else ((1.0, 1.0, num) if cz else (num, num, num)))
+        try:
+            if has_axis:
+                bpy.ops.transform.resize(value=vec, constraint_axis=(cx, cy, cz))
+            else:
+                bpy.ops.transform.resize(value=vec)
+        except Exception:
+            for obj in ctx.selected_objects:
+                obj.scale.x *= vec[0]
+                obj.scale.y *= vec[1]
+                obj.scale.z *= vec[2]
+        lbl = f"Scale {axis} {num:g}".strip()
+        _push_undo(lbl)
+        return True, lbl
+
+    if op == "R":
+        rot_axis = axis if has_axis else "Z"
+        rad = math.radians(num)
+        try:
+            bpy.ops.transform.rotate(
+                value=rad,
+                orient_axis=rot_axis,
+                orient_type="GLOBAL",
+                constraint_axis=(rot_axis == "X", rot_axis == "Y", rot_axis == "Z"),
+            )
+        except Exception:
+            idx = {"X": 0, "Y": 1, "Z": 2}[rot_axis]
+            for obj in ctx.selected_objects:
+                obj.rotation_euler[idx] += rad
+        lbl = f"Rotate {rot_axis} {num:g}"
+        _push_undo(lbl)
+        return True, lbl
+
+    if op == "G":
+        vec = (num, 0.0, 0.0) if cx else ((0.0, num, 0.0) if cy else ((0.0, 0.0, num) if cz else (num, 0.0, 0.0)))
+        try:
+            if has_axis:
+                bpy.ops.transform.translate(value=vec, constraint_axis=(cx, cy, cz))
+            else:
+                bpy.ops.transform.translate(value=vec)
+        except Exception:
+            for obj in ctx.selected_objects:
+                obj.location.x += vec[0]
+                obj.location.y += vec[1]
+                obj.location.z += vec[2]
+        lbl = f"Move {axis} {num:g}".strip()
+        _push_undo(lbl)
+        return True, lbl
+
+    if op == "E":
+        if _ensure_edit_mode(ctx):
+            vec = (num, 0.0, 0.0) if cx else ((0.0, num, 0.0) if cy else (0.0, 0.0, num))
+            bpy.ops.mesh.extrude_region_move(
+                TRANSFORM_OT_translate={
+                    "value": vec,
+                    "constraint_axis": (cx, cy, cz) if has_axis else (False, False, True),
+                }
+            )
+            lbl = f"Extrude {axis} {num:g}".strip()
+            _push_undo(lbl)
+            return True, lbl
+
+    return False, ""
+
+
+
+# ==============================================================================
+# V18 UPGRADES: FUZZY TYPO + TELUGU, BOOLEAN CUTTER, PROCEDURAL PBR, GLOW,
+#               SKY LIGHTING, CURVED PIPE / ARCH / STAIRS, HIGHLIGHT & REBUILD
 # ==============================================================================
 
-TELUGU_MAP = {
+_V18_TELUGU_MAP = {
     "క్యూబ్": "cube",
     "ఘనం": "cube",
     "సిలిండర్": "cylinder",
@@ -229,904 +1558,29 @@ TELUGU_MAP = {
     "bangaram": "gold",
 }
 
-EXACT_TYPO_MAP = {
-    "bavel": "bevel",
-    "bevl": "bevel",
-    "bevell": "bevel",
-    "beval": "bevel",
-    "widht": "width",
-    "wdith": "width",
-    "widh": "width",
-    "heigth": "height",
-    "hight": "height",
-    "heigh": "height",
-    "lenght": "length",
-    "lenth": "length",
-    "dept": "depth",
-    "deph": "depth",
-    "cyllinder": "cylinder",
-    "cylnder": "cylinder",
-    "cilinder": "cylinder",
-    "cylider": "cylinder",
-    "spher": "sphere",
-    "spere": "sphere",
-    "sphear": "sphere",
-    "shere": "sphere",
-    "cub": "cube",
-    "cuub": "cube",
-    "trous": "torus",
-    "toruss": "torus",
-    "extude": "extrude",
-    "extrud": "extrude",
-    "exrude": "extrude",
-    "inest": "inset",
-    "subdivde": "subdivide",
-    "subdiv": "subdivide",
-    "subd": "subdivide",
-    "bolean": "boolean",
-    "boolen": "boolean",
-    "boolian": "boolean",
-    "subract": "subtract",
-    "subtrct": "subtract",
-    "substract": "subtract",
-    "unoin": "union",
-    "intersec": "intersect",
-    "interset": "intersect",
-    "materal": "material",
-    "matrial": "material",
-    "materail": "material",
-    "stares": "stairs",
-    "stiars": "stairs",
-    "stais": "stairs",
-    "curvd": "curved",
-    "curv": "curved",
-    "pype": "pipe",
-    "pip": "pipe",
-    "arhc": "arch",
-    "ach": "arch",
-    "rotat": "rotate",
-    "roate": "rotate",
-    "rotatt": "rotate",
-    "scael": "scale",
-    "scal": "scale",
-    "sacle": "scale",
-    "moev": "move",
-    "mve": "move",
-    "duplicat": "duplicate",
-    "duplcate": "duplicate",
-    "smoth": "smooth",
-    "smoothh": "smooth",
-    "sunst": "sunset",
-    "sunet": "sunset",
-    "daylite": "daylight",
-    "dayligth": "daylight",
-    "moonlite": "moonlight",
-    "moonligth": "moonlight",
-    "gloden": "golden",
-    "glden": "golden",
-    "marbel": "marble",
-    "marbl": "marble",
-    "brik": "brick",
-    "birck": "brick",
-    "woter": "water",
-    "watr": "water",
-    "stne": "stone",
-    "ston": "stone",
-    "wod": "wood",
-    "woood": "wood",
-    "gras": "grass",
-    "grss": "grass",
-    "glw": "glow",
-    "gloww": "glow",
-    "solify": "solidify",
-    "solidfy": "solidify",
-    "miror": "mirror",
-    "aray": "array",
-    "deleet": "delete",
-    "delet": "delete",
-    "renam": "rename",
-    "selct": "select",
-    "selet": "select",
-    "studoi": "studio",
-    "studo": "studio",
-    "lighs": "lights",
-    "ligths": "lights",
-    "oragne": "orange",
-    "oraneg": "orange",
-    "cayn": "cyan",
-    "withe": "white",
-    "wite": "white",
+_V18_TYPO_MAP = {
+    "bavel": "bevel", "bevl": "bevel", "bevell": "bevel", "beval": "bevel",
+    "widht": "width", "wdith": "width", "widh": "width",
+    "heigth": "height", "hight": "height", "heigh": "height",
+    "lenght": "length", "lenth": "length", "dept": "depth", "deph": "depth",
+    "cyllinder": "cylinder", "cylnder": "cylinder", "cilinder": "cylinder",
+    "spher": "sphere", "spere": "sphere", "sphear": "sphere",
+    "extude": "extrude", "extrud": "extrude", "subdivde": "subdivide",
+    "bolean": "boolean", "boolen": "boolean", "boolian": "boolean",
+    "subract": "subtract", "substract": "subtract", "unoin": "union",
+    "intersec": "intersect", "materal": "material", "matrial": "material",
+    "stares": "stairs", "stiars": "stairs", "curvd": "curved",
+    "pype": "pipe", "arhc": "arch", "sunst": "sunset", "sunet": "sunset",
+    "daylite": "daylight", "moonlite": "moonlight", "gloden": "golden",
+    "marbel": "marble", "marbl": "marble", "brik": "brick", "birck": "brick",
+    "woter": "water", "watr": "water", "stne": "stone", "ston": "stone",
+    "gras": "grass", "grss": "grass", "glw": "glow", "gloww": "glow",
+    "solify": "solidify", "solidfy": "solidify", "miror": "mirror",
+    "aray": "array", "deleet": "delete", "renam": "rename", "selct": "select",
+    "studoi": "studio", "lighs": "lights", "oragne": "orange", "cayn": "cyan",
 }
 
-FUZZY_VOCAB = sorted(set([
-    "add", "create", "cube", "sphere", "cylinder", "cone", "torus", "plane",
-    "grid", "monkey", "circle", "stairs", "arch", "curved", "pipe", "camera",
-    "light", "sun", "move", "grab", "rotate", "scale", "width", "height", "length",
-    "depth", "radius", "size", "dimensions", "location", "bevel", "extrude",
-    "inset", "subdivide", "solidify", "subsurf", "mirror", "array", "remesh",
-    "decimate", "wireframe", "boolean", "subtract", "union", "intersect",
-    "material", "color", "stone", "wood", "water", "brick", "marble", "grass",
-    "metal", "gold", "silver", "chrome", "copper", "glass", "glow", "emission",
-    "orange", "blue", "white", "cyan", "green", "purple", "yellow", "pink",
-    "golden", "hour", "sunset", "daylight", "night", "moonlight", "studio",
-    "lights", "smooth", "flat", "shade", "delete", "duplicate", "rename",
-    "select", "deselect", "join", "parent", "origin", "apply", "transform",
-    "clear", "scene", "undo", "redo", "edit", "object", "mode", "render",
-    "save", "segments", "thickness", "angle", "roughness", "metallic",
-    "ground", "under", "frame",
-]))
-
-_SKIP_FUZZY = {
-    "with", "from", "into", "onto", "that", "this", "then", "than", "over",
-    "under", "near", "back", "left", "right", "front", "top", "bottom",
-    "mesh", "name", "step", "steps", "cube", "wall", "roof", "door", "post",
-    "base", "body", "head", "pillar", "column", "floor", "tower", "bridge",
-    "table", "chair", "lamp", "window", "frame", "ring", "ring1", "part",
-}
-
-
-def normalize_and_fix_typos(raw_cmd):
-    if not raw_cmd:
-        return ""
-    text = str(raw_cmd).strip()
-    if not text:
-        return ""
-
-    # 1. Telugu phrase/word replacement
-    for k, v in TELUGU_MAP.items():
-        if k in text:
-            text = text.replace(k, " " + v + " ")
-
-    text = re.sub(r"\s+", " ", text).strip()
-
-    # 2. Protect object names after rename / select / on top of / under
-    tokens = text.split(" ")
-    out = []
-    preserve_next = False
-    for idx, tok in enumerate(tokens):
-        low = tok.lower()
-        clean = re.sub(r"[^a-z0-9_.-]", "", low)
-        if preserve_next:
-            out.append(tok)
-            preserve_next = False
-            continue
-        if clean in ("rename", "select", "delete_obj"):
-            out.append(clean)
-            preserve_next = True
-            continue
-        if clean == "of" and len(out) >= 2 and out[-2].lower() == "on" and out[-1].lower() == "top":
-            out.append(tok)
-            preserve_next = True
-            continue
-
-        # Context-aware "with" -> "width" fix (never breaks "Cut with cube")
-        if clean == "with":
-            prev_low = out[-1].lower() if out else ""
-            next_low = tokens[idx + 1].lower() if idx + 1 < len(tokens) else ""
-            next_is_num = bool(re.match(r"^-?\d+(\.\d+)?$", next_low))
-            if prev_low not in ("cut", "boolean", "align", "snap", "merge", "fill") and (
-                next_is_num or prev_low in ("set", "make", "change")
-            ):
-                out.append("width")
-                continue
-            out.append(tok)
-            continue
-
-        if clean in EXACT_TYPO_MAP:
-            out.append(EXACT_TYPO_MAP[clean])
-            continue
-
-        if (
-            len(clean) >= 4
-            and clean.isalpha()
-            and clean not in FUZZY_VOCAB
-            and clean not in _SKIP_FUZZY
-        ):
-            matches = difflib.get_close_matches(clean, FUZZY_VOCAB, n=1, cutoff=0.82)
-            if matches:
-                out.append(matches[0])
-                continue
-
-        out.append(tok)
-
-    # Handle Telugu SOV verb-at-end order (e.g. "cube add" -> "add cube")
-    if len(out) >= 2 and out[-1].lower() in ("add", "delete", "move", "rotate", "scale"):
-        out = [out[-1]] + out[:-1]
-    return " ".join(out)
-
-
-# ==============================================================================
-# CONTEXT & SPATIAL HELPERS
-# ==============================================================================
-
-def _is_heavy_command(cmd_low):
-    heavy_tokens = (
-        "boolean", "cut with", "remesh", "subsurf", "subdivision",
-        "stairs", "arch", "curved pipe", "clear scene", "golden hour",
-        "sunset", "daylight", "moonlight", "studio lights", "extrude",
-        "bevel", "inset", "subdivide", "solidify", "edit mode",
-    )
-    return any(t in cmd_low for t in heavy_tokens)
-
-
-def _get_active_obj():
-    if bpy is None:
-        return None
-    ctx = bpy.context
-    obj = getattr(ctx, "active_object", None)
-    if obj is None and getattr(ctx, "selected_objects", None):
-        obj = ctx.selected_objects[0]
-    return obj
-
-
-def _set_active_and_select(obj, exclusive=True):
-    if bpy is None or obj is None:
-        return
-    vl = bpy.context.view_layer
-    if exclusive:
-        for o in list(vl.objects):
-            try:
-                o.select_set(False)
-            except Exception:
-                pass
-    try:
-        obj.select_set(True)
-    except Exception:
-        pass
-    try:
-        vl.objects.active = obj
-    except Exception:
-        pass
-
-
-def _ensure_object_mode():
-    if bpy is None:
-        return
-    obj = _get_active_obj()
-    if obj is not None and getattr(obj, "mode", "OBJECT") != "OBJECT":
-        try:
-            bpy.ops.object.mode_set(mode="OBJECT")
-        except Exception:
-            pass
-
-
-def _link_mesh_object(name, bm, location=(0.0, 0.0, 0.0), smooth=False):
-    mesh = bpy.data.meshes.new(name + "_Mesh")
-    bm.normal_update()
-    bm.to_mesh(mesh)
-    bm.free()
-    if smooth:
-        for poly in mesh.polygons:
-            poly.use_smooth = True
-    obj = bpy.data.objects.new(name, mesh)
-    obj.location = Vector(location)
-    bpy.context.collection.objects.link(obj)
-    _set_active_and_select(obj, exclusive=True)
-    return obj
-
-
-def _world_bbox_bounds(obj):
-    bpy.context.view_layer.update()
-    pts = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
-    xs = [p.x for p in pts]
-    ys = [p.y for p in pts]
-    zs = [p.z for p in pts]
-    return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
-
-
-def _find_reference_object(exclude_obj, named=None):
-    if named:
-        nl = named.strip().lower()
-        for o in bpy.data.objects:
-            if o != exclude_obj and o.name.lower() == nl:
-                return o
-    mesh_objs = [o for o in bpy.data.objects if o != exclude_obj and o.type == "MESH"]
-    if mesh_objs:
-        return mesh_objs[-1]
-    return None
-
-
-def _parse_float(text, key, default):
-    m = re.search(r"\b" + key + r"\s*(?:=|:)?\s*(-?\d+(?:\.\d+)?)", text)
-    if m:
-        try:
-            return float(m.group(1))
-        except Exception:
-            return default
-    return default
-
-
-def _parse_int(text, key, default):
-    m = re.search(r"\b" + key + r"\s*(?:=|:)?\s*(\d+)", text)
-    if m:
-        try:
-            return int(m.group(1))
-        except Exception:
-            return default
-    return default
-
-
-def _parse_vec3_after(text, keyword):
-    m = re.search(
-        r"\b" + keyword + r"\s+(-?\d+(?:\.\d+)?)\s*,?\s*(-?\d+(?:\.\d+)?)\s*,?\s*(-?\d+(?:\.\d+)?)",
-        text,
-    )
-    if m:
-        return (float(m.group(1)), float(m.group(2)), float(m.group(3)))
-    return None
-
-
-def _extract_all_numbers(text):
-    return [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", text)]
-
-
-def _prune_orphans():
-    if bpy is None:
-        return
-    try:
-        for m in list(bpy.data.meshes):
-            if m.users == 0:
-                bpy.data.meshes.remove(m)
-    except Exception:
-        pass
-
-
-# ==============================================================================
-# PRIMITIVES + ARCHITECTURAL BMESH BUILDERS (CURVED PIPE, ARCH, STAIRS)
-# ==============================================================================
-
-def _create_primitive(kind, cmd_low):
-    _ensure_object_mode()
-    bm = bmesh.new()
-    smooth = False
-    name = kind.capitalize()
-
-    if kind == "cube":
-        size = _parse_float(cmd_low, "size", 2.0)
-        bmesh.ops.create_cube(bm, size=size)
-    elif kind == "sphere":
-        rad = _parse_float(cmd_low, "radius", 1.0)
-        segs = max(6, min(64, _parse_int(cmd_low, "segments", 24)))
-        rings = max(4, min(48, _parse_int(cmd_low, "rings", 16)))
-        bmesh.ops.create_uvsphere(bm, u_segments=segs, v_segments=rings, radius=rad)
-        smooth = True
-    elif kind == "icosphere":
-        rad = _parse_float(cmd_low, "radius", 1.0)
-        sub = max(1, min(5, _parse_int(cmd_low, "subdivisions", 2)))
-        bmesh.ops.create_icosphere(bm, subdivisions=sub, radius=rad)
-        smooth = True
-    elif kind == "cylinder":
-        rad = _parse_float(cmd_low, "radius", 1.0)
-        depth = _parse_float(cmd_low, "depth", _parse_float(cmd_low, "height", 2.0))
-        segs = max(6, min(64, _parse_int(cmd_low, "segments", 24)))
-        bmesh.ops.create_cone(
-            bm, cap_ends=True, cap_tris=False, segments=segs,
-            radius1=rad, radius2=rad, depth=depth
-        )
-        smooth = True
-    elif kind == "cone":
-        rad1 = _parse_float(cmd_low, "radius", 1.0)
-        depth = _parse_float(cmd_low, "depth", _parse_float(cmd_low, "height", 2.0))
-        segs = max(6, min(64, _parse_int(cmd_low, "segments", 24)))
-        bmesh.ops.create_cone(
-            bm, cap_ends=True, cap_tris=False, segments=segs,
-            radius1=rad1, radius2=0.0, depth=depth
-        )
-        smooth = True
-    elif kind == "plane":
-        size = _parse_float(cmd_low, "size", 4.0)
-        bmesh.ops.create_grid(bm, x_segments=1, y_segments=1, size=size * 0.5)
-    elif kind == "grid":
-        size = _parse_float(cmd_low, "size", 4.0)
-        segs = max(2, min(64, _parse_int(cmd_low, "segments", 10)))
-        bmesh.ops.create_grid(bm, x_segments=segs, y_segments=segs, size=size * 0.5)
-    elif kind == "circle":
-        rad = _parse_float(cmd_low, "radius", 1.0)
-        segs = max(6, min(64, _parse_int(cmd_low, "segments", 24)))
-        bmesh.ops.create_circle(bm, cap_ends=True, radius=rad, segments=segs)
-    elif kind == "torus":
-        major_r = _parse_float(cmd_low, "radius", 1.0)
-        minor_r = _parse_float(cmd_low, "thickness", 0.28)
-        maj_s = max(8, min(64, _parse_int(cmd_low, "segments", 28)))
-        min_s = 14
-        rings = []
-        for i in range(maj_s):
-            theta = 2.0 * math.pi * i / maj_s
-            ct, st = math.cos(theta), math.sin(theta)
-            ring = []
-            for j in range(min_s):
-                phi = 2.0 * math.pi * j / min_s
-                r = major_r + minor_r * math.cos(phi)
-                v = bm.verts.new((r * ct, r * st, minor_r * math.sin(phi)))
-                ring.append(v)
-            rings.append(ring)
-        for i in range(maj_s):
-            r0 = rings[i]
-            r1 = rings[(i + 1) % maj_s]
-            for j in range(min_s):
-                jn = (j + 1) % min_s
-                bm.faces.new((r0[j], r1[j], r1[jn], r0[jn]))
-        smooth = True
-    elif kind == "monkey":
-        bmesh.ops.create_monkey(bm)
-        smooth = True
-    else:
-        bmesh.ops.create_cube(bm, size=2.0)
-
-    loc = _parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 0.0)
-    obj = _link_mesh_object(name, bm, location=loc, smooth=smooth)
-    return obj
-
-
-def _create_curved_pipe(cmd_low):
-    _ensure_object_mode()
-    tube_r = max(0.02, _parse_float(cmd_low, "radius", 0.16))
-    bend_r = max(tube_r + 0.05, _parse_float(cmd_low, "bend", _parse_float(cmd_low, "length", 1.2)))
-    angle_deg = max(15.0, min(360.0, _parse_float(cmd_low, "angle", 90.0)))
-    arc_segs = max(6, min(64, _parse_int(cmd_low, "segments", 20)))
-    ring_segs = max(6, min(32, _parse_int(cmd_low, "rings", 16)))
-
-    bm = bmesh.new()
-    angle_rad = math.radians(angle_deg)
-    rings = []
-    for i in range(arc_segs + 1):
-        t = i / float(arc_segs)
-        theta = t * angle_rad
-        cx = bend_r * math.cos(theta) - bend_r
-        cz = bend_r * math.sin(theta)
-        rx, rz = math.cos(theta), math.sin(theta)
-        ring = []
-        for j in range(ring_segs):
-            phi = 2.0 * math.pi * j / float(ring_segs)
-            cp, sp = math.cos(phi), math.sin(phi)
-            vx = cx + tube_r * cp * rx
-            vy = tube_r * sp
-            vz = cz + tube_r * cp * rz
-            ring.append(bm.verts.new((vx, vy, vz)))
-        rings.append(ring)
-
-    for i in range(arc_segs):
-        r0 = rings[i]
-        r1 = rings[i + 1]
-        for j in range(ring_segs):
-            jn = (j + 1) % ring_segs
-            bm.faces.new((r0[j], r0[jn], r1[jn], r1[j]))
-
-    if angle_deg < 359.0:
-        bm.faces.new(list(reversed(rings[0])))
-        bm.faces.new(list(rings[-1]))
-
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-    loc = _parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 0.0)
-    return _link_mesh_object("CurvedPipe", bm, location=loc, smooth=True)
-
-
-def _create_arch(cmd_low):
-    _ensure_object_mode()
-    width = max(0.4, _parse_float(cmd_low, "width", 2.4))
-    height = max(0.6, _parse_float(cmd_low, "height", 2.8))
-    depth = max(0.1, _parse_float(cmd_low, "depth", 0.6))
-    thick = max(0.08, min(width * 0.4, _parse_float(cmd_low, "thickness", 0.36)))
-    segs = max(6, min(48, _parse_int(cmd_low, "segments", 16)))
-
-    outer_r = width * 0.5
-    inner_r = max(0.1, outer_r - thick)
-    pillar_h = max(0.2, height - outer_r)
-    hy = depth * 0.5
-
-    bm = bmesh.new()
-
-    def _add_prism(x0, x1, z0, z1):
-        v0 = bm.verts.new((x0, -hy, z0))
-        v1 = bm.verts.new((x1, -hy, z0))
-        v2 = bm.verts.new((x1, -hy, z1))
-        v3 = bm.verts.new((x0, -hy, z1))
-        v4 = bm.verts.new((x0, hy, z0))
-        v5 = bm.verts.new((x1, hy, z0))
-        v6 = bm.verts.new((x1, hy, z1))
-        v7 = bm.verts.new((x0, hy, z1))
-        bm.faces.new((v0, v1, v2, v3))
-        bm.faces.new((v5, v4, v7, v6))
-        bm.faces.new((v4, v0, v3, v7))
-        bm.faces.new((v1, v5, v6, v2))
-        bm.faces.new((v3, v2, v6, v7))
-        bm.faces.new((v4, v5, v1, v0))
-
-    _add_prism(-outer_r, -inner_r, 0.0, pillar_h)
-    _add_prism(inner_r, outer_r, 0.0, pillar_h)
-
-    rings = []
-    for i in range(segs + 1):
-        ang = math.pi * (1.0 - i / float(segs))
-        ca, sa = math.cos(ang), math.sin(ang)
-        ix, iz = inner_r * ca, pillar_h + inner_r * sa
-        ox, oz = outer_r * ca, pillar_h + outer_r * sa
-        r_verts = (
-            bm.verts.new((ix, -hy, iz)),
-            bm.verts.new((ox, -hy, oz)),
-            bm.verts.new((ox, hy, oz)),
-            bm.verts.new((ix, hy, iz)),
-        )
-        rings.append(r_verts)
-
-    for i in range(segs):
-        a = rings[i]
-        b = rings[i + 1]
-        for k in range(4):
-            kn = (k + 1) % 4
-            bm.faces.new((a[k], a[kn], b[kn], b[k]))
-
-    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-4)
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-    loc = _parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 0.0)
-    return _link_mesh_object("Arch", bm, location=loc, smooth=False)
-
-
-def _create_stairs(cmd_low):
-    _ensure_object_mode()
-    m_num = re.search(r"\bstairs\s+(\d+)", cmd_low)
-    n_steps = int(m_num.group(1)) if m_num else _parse_int(cmd_low, "steps", 10)
-    n_steps = max(1, min(200, n_steps))
-    width = max(0.2, _parse_float(cmd_low, "width", 1.4))
-    step_h = max(0.05, _parse_float(cmd_low, "height", 0.18))
-    step_d = max(0.08, _parse_float(cmd_low, "depth", 0.28))
-
-    bm = bmesh.new()
-    hw = width * 0.5
-    for i in range(n_steps):
-        y0 = i * step_d
-        y1 = (i + 1) * step_d
-        z0 = 0.0
-        z1 = (i + 1) * step_h
-        verts = [
-            bm.verts.new((-hw, y0, z0)),
-            bm.verts.new((hw, y0, z0)),
-            bm.verts.new((hw, y1, z0)),
-            bm.verts.new((-hw, y1, z0)),
-            bm.verts.new((-hw, y0, z1)),
-            bm.verts.new((hw, y0, z1)),
-            bm.verts.new((hw, y1, z1)),
-            bm.verts.new((-hw, y1, z1)),
-        ]
-        bm.faces.new((verts[0], verts[3], verts[2], verts[1]))
-        bm.faces.new((verts[4], verts[5], verts[6], verts[7]))
-        bm.faces.new((verts[0], verts[1], verts[5], verts[4]))
-        bm.faces.new((verts[2], verts[3], verts[7], verts[6]))
-        bm.faces.new((verts[0], verts[4], verts[7], verts[3]))
-        bm.faces.new((verts[1], verts[2], verts[6], verts[5]))
-
-    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-4)
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-    loc = _parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 0.0)
-    return _link_mesh_object("Stairs", bm, location=loc, smooth=False)
-
-
-# ==============================================================================
-# 1-COMMAND SMART BOOLEAN CUTTER (AUTO-APPLY + CLEANUP)
-# ==============================================================================
-
-def _apply_boolean_clean(target, cutter, operation="DIFFERENCE"):
-    _ensure_object_mode()
-    if target is None or cutter is None or target == cutter:
-        return False, "Need valid target and cutter objects"
-    if target.type != "MESH" or cutter.type != "MESH":
-        return False, "Boolean requires MESH objects"
-
-    mod = target.modifiers.new(name="BF_Boolean", type="BOOLEAN")
-    mod.operation = operation
-    mod.object = cutter
-    try:
-        mod.solver = "EXACT"
-    except Exception:
-        pass
-
-    applied = False
-    _set_active_and_select(target, exclusive=True)
-    try:
-        deps = bpy.context.evaluated_depsgraph_get()
-        eval_obj = target.evaluated_get(deps)
-        new_mesh = bpy.data.meshes.new_from_object(
-            eval_obj, preserve_all_data_layers=True, depsgraph=deps
-        )
-        old_mesh = target.data
-        target.modifiers.remove(mod)
-        target.data = new_mesh
-        if old_mesh and old_mesh.users == 0:
-            bpy.data.meshes.remove(old_mesh)
-        applied = True
-    except Exception:
-        try:
-            bpy.ops.object.modifier_apply(modifier=mod.name)
-            applied = True
-        except Exception:
-            applied = False
-
-    try:
-        cutter_mesh = cutter.data
-        bpy.data.objects.remove(cutter, do_unlink=True)
-        if cutter_mesh and cutter_mesh.users == 0:
-            bpy.data.meshes.remove(cutter_mesh)
-    except Exception:
-        pass
-
-    _set_active_and_select(target, exclusive=True)
-    return applied, ("Boolean " + operation.lower() + " applied & cutter cleaned" if applied else "Boolean failed")
-
-
-def _smart_cut_with_primitive(cmd_low):
-    target = _get_active_obj()
-    if target is None or target.type != "MESH":
-        meshes_in_scene = [o for o in bpy.data.objects if o.type == "MESH"]
-        target = meshes_in_scene[-1] if meshes_in_scene else None
-    if target is None or target.type != "MESH":
-        return False, "Select a mesh object before cutting", None
-
-    shape = "cube"
-    if "cylinder" in cmd_low:
-        shape = "cylinder"
-    elif "sphere" in cmd_low:
-        shape = "sphere"
-
-    bb_world = [target.matrix_world @ Vector(corner) for corner in target.bound_box]
-    center = sum(bb_world, Vector((0.0, 0.0, 0.0))) / 8.0
-    dims = target.dimensions
-    min_dim = max(0.2, min(dims.x, dims.y, dims.z))
-
-    custom_at = _parse_vec3_after(cmd_low, "at")
-    cutter_loc = Vector(custom_at) if custom_at else center.copy()
-    offset = _parse_vec3_after(cmd_low, "offset")
-    if offset:
-        cutter_loc += Vector(offset)
-
-    bm = bmesh.new()
-    if shape == "cube":
-        size = _parse_float(cmd_low, "size", min_dim * 0.62)
-        bmesh.ops.create_cube(bm, size=size)
-    elif shape == "cylinder":
-        rad = _parse_float(cmd_low, "radius", min_dim * 0.34)
-        depth = _parse_float(cmd_low, "depth", max(dims.z, min_dim) * 1.35)
-        bmesh.ops.create_cone(
-            bm, cap_ends=True, cap_tris=False, segments=28,
-            radius1=rad, radius2=rad, depth=depth
-        )
-    else:
-        rad = _parse_float(cmd_low, "radius", min_dim * 0.45)
-        bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=16, radius=rad)
-
-    cutter = _link_mesh_object("__BF_Cutter__", bm, location=cutter_loc, smooth=False)
-    w = _parse_float(cmd_low, "width", -1.0)
-    h = _parse_float(cmd_low, "height", -1.0)
-    d = _parse_float(cmd_low, "length", -1.0)
-    if w > 0:
-        cutter.dimensions.x = w
-    if d > 0:
-        cutter.dimensions.y = d
-    if h > 0:
-        cutter.dimensions.z = h
-    bpy.context.view_layer.update()
-
-    ok, msg = _apply_boolean_clean(target, cutter, operation="DIFFERENCE")
-    return ok, msg, target
-
-
-def _handle_boolean_command(cmd_low):
-    op = "DIFFERENCE"
-    if "union" in cmd_low:
-        op = "UNION"
-    elif "intersect" in cmd_low:
-        op = "INTERSECT"
-
-    target = _get_active_obj()
-    if target is None:
-        return False, "No active target object for boolean", None
-
-    m = re.search(r"boolean\s+(?:subtract|difference|union|intersect)\s+([a-zA-Z0-9_.-]+)", cmd_low)
-    cutter = None
-    if m:
-        cname = m.group(1)
-        for o in bpy.data.objects:
-            if o.name.lower() == cname.lower() and o != target:
-                cutter = o
-                break
-    if cutter is None:
-        for o in bpy.context.selected_objects:
-            if o != target and o.type == "MESH":
-                cutter = o
-                break
-    if cutter is None:
-        return False, "Need a second selected or named cutter object", target
-
-    ok, msg = _apply_boolean_clean(target, cutter, operation=op)
-    return ok, msg, target
-
-
-# ==============================================================================
-# PROCEDURAL PBR MATERIALS + GLOWING EMISSION (BLENDER 5.3 SAFE)
-# ==============================================================================
-
-def _set_socket(node, names, val):
-    for n in names:
-        if n in node.inputs:
-            try:
-                node.inputs[n].default_value = val
-                return node.inputs[n]
-            except Exception:
-                pass
-    return None
-
-
-def _assign_material(obj, mat):
-    if obj is None or not hasattr(obj.data, "materials"):
-        return
-    if len(obj.data.materials) == 0:
-        obj.data.materials.append(mat)
-    else:
-        obj.data.materials[0] = mat
-
-
-def _fresh_pbr_mat(name):
-    mat = bpy.data.materials.new(name=name)
-    mat.use_nodes = True
-    nt = mat.node_tree
-    nt.nodes.clear()
-    out = nt.nodes.new("ShaderNodeOutputMaterial")
-    out.location = (520, 0)
-    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
-    bsdf.location = (220, 0)
-    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
-    return mat, nt, bsdf
-
-
-def _apply_procedural_pbr(obj, mat_kind):
-    mat, nt, bsdf = _fresh_pbr_mat("BF_PBR_" + mat_kind.capitalize())
-    tc = nt.nodes.new("ShaderNodeTexCoord")
-    tc.location = (-720, 0)
-    mp = nt.nodes.new("ShaderNodeMapping")
-    mp.location = (-520, 0)
-    nt.links.new(tc.outputs["Object"], mp.inputs["Vector"])
-
-    if mat_kind == "stone":
-        noise = nt.nodes.new("ShaderNodeTexNoise")
-        noise.location = (-300, 120)
-        noise.inputs["Scale"].default_value = 11.0
-        noise.inputs["Detail"].default_value = 10.0
-        noise.inputs["Roughness"].default_value = 0.65
-        nt.links.new(mp.outputs["Vector"], noise.inputs["Vector"])
-
-        ramp = nt.nodes.new("ShaderNodeValToRGB")
-        ramp.location = (-60, 140)
-        ramp.color_ramp.elements[0].position = 0.25
-        ramp.color_ramp.elements[0].color = (0.14, 0.14, 0.15, 1.0)
-        ramp.color_ramp.elements[1].position = 0.78
-        ramp.color_ramp.elements[1].color = (0.48, 0.47, 0.45, 1.0)
-        nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
-        nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
-
-        bump = nt.nodes.new("ShaderNodeBump")
-        bump.location = (-20, -140)
-        bump.inputs["Strength"].default_value = 0.45
-        bump.inputs["Distance"].default_value = 0.04
-        nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
-        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-        _set_socket(bsdf, ("Roughness",), 0.86)
-
-    elif mat_kind == "wood":
-        mp.inputs["Scale"].default_value = (1.5, 1.5, 6.0)
-        wave = nt.nodes.new("ShaderNodeTexWave")
-        wave.location = (-300, 120)
-        wave.wave_type = "RINGS"
-        wave.rings_direction = "Z"
-        wave.inputs["Scale"].default_value = 4.5
-        wave.inputs["Distortion"].default_value = 6.5
-        wave.inputs["Detail"].default_value = 6.0
-        nt.links.new(mp.outputs["Vector"], wave.inputs["Vector"])
-
-        ramp = nt.nodes.new("ShaderNodeValToRGB")
-        ramp.location = (-60, 140)
-        ramp.color_ramp.elements[0].position = 0.2
-        ramp.color_ramp.elements[0].color = (0.12, 0.055, 0.022, 1.0)
-        ramp.color_ramp.elements[1].position = 0.8
-        ramp.color_ramp.elements[1].color = (0.42, 0.22, 0.09, 1.0)
-        nt.links.new(wave.outputs["Fac"], ramp.inputs["Fac"])
-        nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
-
-        bump = nt.nodes.new("ShaderNodeBump")
-        bump.location = (-20, -140)
-        bump.inputs["Strength"].default_value = 0.24
-        bump.inputs["Distance"].default_value = 0.02
-        nt.links.new(wave.outputs["Fac"], bump.inputs["Height"])
-        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-        _set_socket(bsdf, ("Roughness",), 0.56)
-
-    elif mat_kind == "water":
-        noise = nt.nodes.new("ShaderNodeTexNoise")
-        noise.location = (-300, -80)
-        noise.inputs["Scale"].default_value = 18.0
-        noise.inputs["Detail"].default_value = 8.0
-        noise.inputs["Roughness"].default_value = 0.55
-        nt.links.new(mp.outputs["Vector"], noise.inputs["Vector"])
-
-        bump = nt.nodes.new("ShaderNodeBump")
-        bump.location = (-20, -120)
-        bump.inputs["Strength"].default_value = 0.16
-        bump.inputs["Distance"].default_value = 0.02
-        nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
-        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-
-        _set_socket(bsdf, ("Base Color",), (0.05, 0.34, 0.44, 1.0))
-        _set_socket(bsdf, ("Roughness",), 0.03)
-        _set_socket(bsdf, ("IOR",), 1.333)
-        _set_socket(bsdf, ("Transmission Weight", "Transmission"), 0.92)
-
-    elif mat_kind == "brick":
-        brick = nt.nodes.new("ShaderNodeTexBrick")
-        brick.location = (-280, 120)
-        brick.inputs["Scale"].default_value = 5.5
-        brick.inputs["Mortar Size"].default_value = 0.024
-        brick.inputs["Color1"].default_value = (0.48, 0.14, 0.08, 1.0)
-        brick.inputs["Color2"].default_value = (0.34, 0.10, 0.06, 1.0)
-        brick.inputs["Mortar"].default_value = (0.62, 0.60, 0.56, 1.0)
-        nt.links.new(mp.outputs["Vector"], brick.inputs["Vector"])
-        nt.links.new(brick.outputs["Color"], bsdf.inputs["Base Color"])
-
-        bump = nt.nodes.new("ShaderNodeBump")
-        bump.location = (-20, -140)
-        bump.inputs["Strength"].default_value = 0.38
-        bump.inputs["Distance"].default_value = 0.03
-        nt.links.new(brick.outputs["Fac"], bump.inputs["Height"])
-        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-        _set_socket(bsdf, ("Roughness",), 0.82)
-
-    elif mat_kind == "marble":
-        wave = nt.nodes.new("ShaderNodeTexWave")
-        wave.location = (-300, 120)
-        wave.wave_type = "BANDS"
-        wave.inputs["Scale"].default_value = 3.2
-        wave.inputs["Distortion"].default_value = 9.0
-        wave.inputs["Detail"].default_value = 8.0
-        nt.links.new(mp.outputs["Vector"], wave.inputs["Vector"])
-
-        ramp = nt.nodes.new("ShaderNodeValToRGB")
-        ramp.location = (-60, 140)
-        ramp.color_ramp.elements[0].position = 0.15
-        ramp.color_ramp.elements[0].color = (0.16, 0.17, 0.19, 1.0)
-        ramp.color_ramp.elements[1].position = 0.42
-        ramp.color_ramp.elements[1].color = (0.93, 0.92, 0.89, 1.0)
-        nt.links.new(wave.outputs["Fac"], ramp.inputs["Fac"])
-        nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
-        _set_socket(bsdf, ("Roughness",), 0.12)
-        _set_socket(bsdf, ("Coat Weight", "Clearcoat"), 0.25)
-
-    elif mat_kind == "grass":
-        noise = nt.nodes.new("ShaderNodeTexNoise")
-        noise.location = (-300, 120)
-        noise.inputs["Scale"].default_value = 24.0
-        noise.inputs["Detail"].default_value = 12.0
-        noise.inputs["Roughness"].default_value = 0.72
-        nt.links.new(mp.outputs["Vector"], noise.inputs["Vector"])
-
-        ramp = nt.nodes.new("ShaderNodeValToRGB")
-        ramp.location = (-60, 140)
-        ramp.color_ramp.elements[0].position = 0.28
-        ramp.color_ramp.elements[0].color = (0.04, 0.17, 0.03, 1.0)
-        ramp.color_ramp.elements[1].position = 0.76
-        ramp.color_ramp.elements[1].color = (0.19, 0.42, 0.06, 1.0)
-        nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
-        nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
-
-        bump = nt.nodes.new("ShaderNodeBump")
-        bump.location = (-20, -140)
-        bump.inputs["Strength"].default_value = 0.34
-        bump.inputs["Distance"].default_value = 0.025
-        nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
-        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-        _set_socket(bsdf, ("Roughness",), 0.88)
-
-    _assign_material(obj, mat)
-    return True, "Applied procedural " + mat_kind + " PBR"
-
-
-GLOW_COLORS = {
+_V18_GLOW_COLORS = {
     "orange": (1.0, 0.36, 0.04, 1.0),
     "blue": (0.08, 0.45, 1.0, 1.0),
     "white": (1.0, 0.98, 0.95, 1.0),
@@ -1139,58 +1593,359 @@ GLOW_COLORS = {
     "yellow": (1.0, 0.92, 0.14, 1.0),
 }
 
-BASIC_COLORS = {
-    "red": ((0.72, 0.06, 0.05, 1.0), 0.45, 0.0),
-    "blue": ((0.06, 0.22, 0.72, 1.0), 0.45, 0.0),
-    "green": ((0.08, 0.48, 0.12, 1.0), 0.50, 0.0),
-    "yellow": ((0.85, 0.72, 0.08, 1.0), 0.42, 0.0),
-    "orange": ((0.86, 0.32, 0.04, 1.0), 0.45, 0.0),
-    "purple": ((0.42, 0.08, 0.68, 1.0), 0.45, 0.0),
-    "pink": ((0.85, 0.24, 0.52, 1.0), 0.45, 0.0),
-    "cyan": ((0.05, 0.68, 0.78, 1.0), 0.40, 0.0),
-    "white": ((0.92, 0.92, 0.92, 1.0), 0.50, 0.0),
-    "black": ((0.03, 0.03, 0.035, 1.0), 0.55, 0.0),
-    "gray": ((0.36, 0.36, 0.38, 1.0), 0.60, 0.0),
-    "grey": ((0.36, 0.36, 0.38, 1.0), 0.60, 0.0),
-    "brown": ((0.26, 0.13, 0.05, 1.0), 0.65, 0.0),
-    "gold": ((0.96, 0.74, 0.22, 1.0), 0.20, 1.0),
-    "silver": ((0.88, 0.89, 0.91, 1.0), 0.18, 1.0),
-    "chrome": ((0.94, 0.95, 0.96, 1.0), 0.06, 1.0),
-    "copper": ((0.85, 0.40, 0.24, 1.0), 0.24, 1.0),
-    "metal": ((0.65, 0.67, 0.70, 1.0), 0.25, 1.0),
-    "glass": ((0.94, 0.98, 1.0, 1.0), 0.04, 0.0),
-}
+
+def _v18_normalize_query(raw_cmd):
+    if not raw_cmd:
+        return ""
+    text = str(raw_cmd).strip()
+    for k, v in _V18_TELUGU_MAP.items():
+        if k in text:
+            text = text.replace(k, " " + v + " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    tokens = text.split(" ")
+    out = []
+    preserve_next = False
+    for idx, tok in enumerate(tokens):
+        low = tok.lower()
+        clean = re.sub(r"[^a-z0-9_.-]", "", low)
+        if preserve_next:
+            out.append(tok)
+            preserve_next = False
+            continue
+        if clean in ("rename", "select"):
+            out.append(tok)
+            preserve_next = True
+            continue
+        if clean == "of" and len(out) >= 2 and out[-2].lower() == "on" and out[-1].lower() == "top":
+            out.append(tok)
+            preserve_next = True
+            continue
+        if clean == "with":
+            prev_low = out[-1].lower() if out else ""
+            next_low = tokens[idx + 1].lower() if idx + 1 < len(tokens) else ""
+            next_is_num = bool(re.match(r"^-?\d+(\.\d+)?$", next_low))
+            if prev_low not in ("cut", "boolean", "align", "snap", "merge", "fill") and (
+                next_is_num or prev_low in ("set", "make", "change")
+            ):
+                out.append("width")
+                continue
+            out.append(tok)
+            continue
+        if clean in _V18_TYPO_MAP:
+            out.append(_V18_TYPO_MAP[clean])
+            continue
+        out.append(tok)
+    if len(out) >= 2 and out[-1].lower() in ("add", "delete", "move", "rotate", "scale"):
+        out = [out[-1]] + out[:-1]
+    return " ".join(out)
 
 
-def _apply_glow_material(obj, color_name, strength=8.0):
-    rgba = GLOW_COLORS.get(color_name, GLOW_COLORS["cyan"])
-    mat, nt, bsdf = _fresh_pbr_mat("BF_Glow_" + color_name.capitalize())
-    _set_socket(bsdf, ("Base Color",), rgba)
-    _set_socket(bsdf, ("Emission Color", "Emission"), rgba)
-    _set_socket(bsdf, ("Emission Strength",), float(strength))
-    _set_socket(bsdf, ("Roughness",), 0.25)
-    _assign_material(obj, mat)
-    return True, "Applied glow " + color_name + " (" + str(strength) + ")"
+def _v18_prune_orphans():
+    try:
+        for m in list(bpy.data.meshes):
+            if m.users == 0:
+                bpy.data.meshes.remove(m)
+    except Exception:
+        pass
 
 
-def _apply_basic_material(obj, color_name):
-    rgba, rough, metal = BASIC_COLORS[color_name]
-    mat, nt, bsdf = _fresh_pbr_mat("BF_Mat_" + color_name.capitalize())
-    _set_socket(bsdf, ("Base Color",), rgba)
-    _set_socket(bsdf, ("Roughness",), rough)
-    _set_socket(bsdf, ("Metallic",), metal)
-    if color_name == "glass":
-        _set_socket(bsdf, ("IOR",), 1.45)
-        _set_socket(bsdf, ("Transmission Weight", "Transmission"), 0.95)
-    _assign_material(obj, mat)
-    return True, "Applied material " + color_name
+def _v18_emit_step_ack(step_id, batch_id, obj_name, cmd, ok, msg):
+    if step_id is None or int(step_id) <= 0:
+        return
+    try:
+        payload = {
+            "step_id": int(step_id),
+            "batch_id": str(batch_id or ""),
+            "obj_name": str(obj_name or ""),
+            "cmd": str(cmd or ""),
+            "ok": bool(ok),
+            "msg": str(msg or "")[:180],
+            "ts": int(time.time() * 1000),
+        }
+        with open(_tmp_file("bf_step_ack.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
-# ==============================================================================
-# SKY & WORLD LIGHTING PRESETS (NISHITA SKY + SUN POWER 4.5 + STUDIO RIG)
-# ==============================================================================
+def _v18_record_recipe(obj, cmd_text, step_id=-1):
+    if obj is None or not cmd_text:
+        return
+    try:
+        raw = obj.get("bf_recipe_json", "[]")
+        steps = json.loads(raw) if isinstance(raw, str) else []
+        if not isinstance(steps, list):
+            steps = []
+    except Exception:
+        steps = []
+    steps.append({"step_id": int(step_id) if step_id is not None else -1, "cmd": str(cmd_text).strip()})
+    try:
+        obj["bf_recipe_json"] = json.dumps(steps, ensure_ascii=False)
+    except Exception:
+        pass
+    _RECIPES_CACHE[obj.name] = steps
 
-def _clear_preset_lights():
+
+def _v18_is_heavy_cmd(cmd_low):
+    heavy = (
+        "boolean", "cut with", "remesh", "subsurf", "subdivision",
+        "stairs", "arch", "curved pipe", "clear scene", "delete all",
+        "golden hour", "sunset", "daylight", "moonlight", "studio light",
+        "extrude", "bevel", "inset", "subdivide", "solidify", "edit mode",
+    )
+    return any(t in cmd_low for t in heavy)
+
+
+def _v18_parse_float(text, key, default):
+    m = re.search(r"\b" + key + r"\s*(?:=|:)?\s*(-?\d+(?:\.\d+)?)", text)
+    if m:
+        try:
+            return float(m.group(1))
+        except Exception:
+            return default
+    return default
+
+
+def _v18_parse_int(text, key, default):
+    m = re.search(r"\b" + key + r"\s*(?:=|:)?\s*(\d+)", text)
+    if m:
+        try:
+            return int(m.group(1))
+        except Exception:
+            return default
+    return default
+
+
+def _v18_parse_vec3_after(text, keyword):
+    m = re.search(
+        r"\b" + keyword + r"\s+(-?\d+(?:\.\d+)?)\s*,?\s*(-?\d+(?:\.\d+)?)\s*,?\s*(-?\d+(?:\.\d+)?)",
+        text,
+    )
+    if m:
+        return (float(m.group(1)), float(m.group(2)), float(m.group(3)))
+    return None
+
+
+def _v18_set_active(ctx, obj, exclusive=True):
+    if obj is None:
+        return
+    if exclusive:
+        for o in list(ctx.view_layer.objects):
+            try:
+                o.select_set(False)
+            except Exception:
+                pass
+    try:
+        obj.select_set(True)
+    except Exception:
+        pass
+    try:
+        ctx.view_layer.objects.active = obj
+    except Exception:
+        pass
+    _track_active_object(ctx)
+
+
+def _v18_ensure_object_mode(ctx):
+    if ctx.mode != "OBJECT" and ctx.active_object is not None:
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            pass
+
+
+def _v18_link_bm(ctx, name, bm, loc=(0.0, 0.0, 0.0), smooth=False):
+    mesh = bpy.data.meshes.new(name + "_Mesh")
+    bm.normal_update()
+    bm.to_mesh(mesh)
+    bm.free()
+    if smooth:
+        for p in mesh.polygons:
+            p.use_smooth = True
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = Vector(loc)
+    ctx.collection.objects.link(obj)
+    _v18_set_active(ctx, obj, exclusive=True)
+    return obj
+
+
+def _v18_set_socket(node, names, val):
+    for n in names:
+        if n in node.inputs:
+            try:
+                node.inputs[n].default_value = val
+                return node.inputs[n]
+            except Exception:
+                pass
+    return None
+
+
+def _v18_fresh_pbr(name):
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    out.location = (520, 0)
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (220, 0)
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    return mat, nt, bsdf
+
+
+def _v18_assign_mat(obj, mat):
+    if obj is None or not hasattr(obj.data, "materials"):
+        return
+    if len(obj.data.materials) == 0:
+        obj.data.materials.append(mat)
+    else:
+        obj.data.materials[0] = mat
+
+
+def _v18_apply_procedural_pbr(obj, mat_kind):
+    mat, nt, bsdf = _v18_fresh_pbr("BF_PBR_" + mat_kind.capitalize())
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    tc.location = (-720, 0)
+    mp = nt.nodes.new("ShaderNodeMapping")
+    mp.location = (-520, 0)
+    nt.links.new(tc.outputs["Object"], mp.inputs["Vector"])
+
+    if mat_kind == "stone":
+        noise = nt.nodes.new("ShaderNodeTexNoise")
+        noise.inputs["Scale"].default_value = 11.0
+        noise.inputs["Detail"].default_value = 10.0
+        noise.inputs["Roughness"].default_value = 0.65
+        nt.links.new(mp.outputs["Vector"], noise.inputs["Vector"])
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].position = 0.25
+        ramp.color_ramp.elements[0].color = (0.14, 0.14, 0.15, 1.0)
+        ramp.color_ramp.elements[1].position = 0.78
+        ramp.color_ramp.elements[1].color = (0.48, 0.47, 0.45, 1.0)
+        nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+        nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.inputs["Strength"].default_value = 0.45
+        bump.inputs["Distance"].default_value = 0.04
+        nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
+        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        _v18_set_socket(bsdf, ("Roughness",), 0.86)
+    elif mat_kind == "wood":
+        mp.inputs["Scale"].default_value = (1.5, 1.5, 6.0)
+        wave = nt.nodes.new("ShaderNodeTexWave")
+        wave.wave_type = "RINGS"
+        wave.rings_direction = "Z"
+        wave.inputs["Scale"].default_value = 4.5
+        wave.inputs["Distortion"].default_value = 6.5
+        wave.inputs["Detail"].default_value = 6.0
+        nt.links.new(mp.outputs["Vector"], wave.inputs["Vector"])
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].position = 0.2
+        ramp.color_ramp.elements[0].color = (0.12, 0.055, 0.022, 1.0)
+        ramp.color_ramp.elements[1].position = 0.8
+        ramp.color_ramp.elements[1].color = (0.42, 0.22, 0.09, 1.0)
+        nt.links.new(wave.outputs["Fac"], ramp.inputs["Fac"])
+        nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.inputs["Strength"].default_value = 0.24
+        bump.inputs["Distance"].default_value = 0.02
+        nt.links.new(wave.outputs["Fac"], bump.inputs["Height"])
+        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        _v18_set_socket(bsdf, ("Roughness",), 0.56)
+    elif mat_kind == "water":
+        noise = nt.nodes.new("ShaderNodeTexNoise")
+        noise.inputs["Scale"].default_value = 18.0
+        noise.inputs["Detail"].default_value = 8.0
+        noise.inputs["Roughness"].default_value = 0.55
+        nt.links.new(mp.outputs["Vector"], noise.inputs["Vector"])
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.inputs["Strength"].default_value = 0.16
+        bump.inputs["Distance"].default_value = 0.02
+        nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
+        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        _v18_set_socket(bsdf, ("Base Color",), (0.05, 0.34, 0.44, 1.0))
+        _v18_set_socket(bsdf, ("Roughness",), 0.03)
+        _v18_set_socket(bsdf, ("IOR",), 1.333)
+        _v18_set_socket(bsdf, ("Transmission Weight", "Transmission"), 0.92)
+    elif mat_kind == "brick":
+        brick = nt.nodes.new("ShaderNodeTexBrick")
+        brick.inputs["Scale"].default_value = 5.5
+        brick.inputs["Mortar Size"].default_value = 0.024
+        brick.inputs["Color1"].default_value = (0.48, 0.14, 0.08, 1.0)
+        brick.inputs["Color2"].default_value = (0.34, 0.10, 0.06, 1.0)
+        brick.inputs["Mortar"].default_value = (0.62, 0.60, 0.56, 1.0)
+        nt.links.new(mp.outputs["Vector"], brick.inputs["Vector"])
+        nt.links.new(brick.outputs["Color"], bsdf.inputs["Base Color"])
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.inputs["Strength"].default_value = 0.38
+        bump.inputs["Distance"].default_value = 0.03
+        nt.links.new(brick.outputs["Fac"], bump.inputs["Height"])
+        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        _v18_set_socket(bsdf, ("Roughness",), 0.82)
+    elif mat_kind == "marble":
+        wave = nt.nodes.new("ShaderNodeTexWave")
+        wave.wave_type = "BANDS"
+        wave.inputs["Scale"].default_value = 3.2
+        wave.inputs["Distortion"].default_value = 9.0
+        wave.inputs["Detail"].default_value = 8.0
+        nt.links.new(mp.outputs["Vector"], wave.inputs["Vector"])
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].position = 0.15
+        ramp.color_ramp.elements[0].color = (0.16, 0.17, 0.19, 1.0)
+        ramp.color_ramp.elements[1].position = 0.42
+        ramp.color_ramp.elements[1].color = (0.93, 0.92, 0.89, 1.0)
+        nt.links.new(wave.outputs["Fac"], ramp.inputs["Fac"])
+        nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+        _v18_set_socket(bsdf, ("Roughness",), 0.12)
+        _v18_set_socket(bsdf, ("Coat Weight", "Clearcoat"), 0.25)
+    elif mat_kind == "grass":
+        noise = nt.nodes.new("ShaderNodeTexNoise")
+        noise.inputs["Scale"].default_value = 24.0
+        noise.inputs["Detail"].default_value = 12.0
+        noise.inputs["Roughness"].default_value = 0.72
+        nt.links.new(mp.outputs["Vector"], noise.inputs["Vector"])
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].position = 0.28
+        ramp.color_ramp.elements[0].color = (0.04, 0.17, 0.03, 1.0)
+        ramp.color_ramp.elements[1].position = 0.76
+        ramp.color_ramp.elements[1].color = (0.19, 0.42, 0.06, 1.0)
+        nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+        nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.inputs["Strength"].default_value = 0.34
+        bump.inputs["Distance"].default_value = 0.025
+        nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
+        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        _v18_set_socket(bsdf, ("Roughness",), 0.88)
+
+    _v18_assign_mat(obj, mat)
+    _push_undo("PBR " + mat_kind.capitalize())
+    return True, "PBR: " + mat_kind.capitalize()
+
+
+def _v18_apply_glow(obj, color_name, strength=8.0):
+    rgba = _V18_GLOW_COLORS.get(color_name, _V18_GLOW_COLORS["cyan"])
+    mat, nt, bsdf = _v18_fresh_pbr("BF_Glow_" + color_name.capitalize())
+    _v18_set_socket(bsdf, ("Base Color",), rgba)
+    _v18_set_socket(bsdf, ("Emission Color", "Emission"), rgba)
+    _v18_set_socket(bsdf, ("Emission Strength",), float(strength))
+    _v18_set_socket(bsdf, ("Roughness",), 0.25)
+    _v18_assign_mat(obj, mat)
+    _push_undo("Glow " + color_name.capitalize())
+    return True, f"Glow: {color_name.capitalize()} ({strength:g})"
+
+
+def _v18_apply_lighting_preset(ctx, preset_key):
+    scene = ctx.scene
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("BF_World")
+    world = scene.world
+    world.use_nodes = True
+    nt = world.node_tree
+    nt.nodes.clear()
+    wout = nt.nodes.new("ShaderNodeOutputWorld")
+    bg = nt.nodes.new("ShaderNodeBackground")
+    nt.links.new(bg.outputs["Background"], wout.inputs["Surface"])
+
     for o in list(bpy.data.objects):
         if o.type == "LIGHT" and o.name.startswith("BF_Light_"):
             ld = o.data
@@ -1198,44 +1953,22 @@ def _clear_preset_lights():
             if ld and ld.users == 0:
                 bpy.data.lights.remove(ld)
 
+    def _spawn(name, ltype, energy, color, loc, rot_deg, size=3.0):
+        ldata = bpy.data.lights.new(name=name + "_Data", type=ltype)
+        ldata.energy = float(energy)
+        ldata.color = color
+        if ltype == "AREA":
+            ldata.size = float(size)
+        lobj = bpy.data.objects.new(name=name, object_data=ldata)
+        lobj.location = Vector(loc)
+        lobj.rotation_euler = Euler(
+            (math.radians(rot_deg[0]), math.radians(rot_deg[1]), math.radians(rot_deg[2])), "XYZ"
+        )
+        ctx.collection.objects.link(lobj)
 
-def _spawn_light(name, ltype, energy, color, loc, rot_deg, size=3.0):
-    ldata = bpy.data.lights.new(name=name + "_Data", type=ltype)
-    ldata.energy = float(energy)
-    ldata.color = color
-    if ltype == "AREA":
-        ldata.size = float(size)
-    lobj = bpy.data.objects.new(name=name, object_data=ldata)
-    lobj.location = Vector(loc)
-    lobj.rotation_euler = Euler(
-        (math.radians(rot_deg[0]), math.radians(rot_deg[1]), math.radians(rot_deg[2])),
-        "XYZ",
-    )
-    bpy.context.collection.objects.link(lobj)
-    return lobj
-
-
-def _apply_lighting_preset(preset_key):
-    scene = bpy.context.scene
-    if scene.world is None:
-        scene.world = bpy.data.worlds.new("BF_World")
-    world = scene.world
-    world.use_nodes = True
-    nt = world.node_tree
-    nt.nodes.clear()
-
-    wout = nt.nodes.new("ShaderNodeOutputWorld")
-    wout.location = (420, 0)
-    bg = nt.nodes.new("ShaderNodeBackground")
-    bg.location = (180, 0)
-    nt.links.new(bg.outputs["Background"], wout.inputs["Surface"])
-
-    _clear_preset_lights()
-
-    def _setup_nishita(elev_deg, rot_deg, air, dust, ozone, bg_str):
+    def _nishita(elev_deg, rot_deg, air, dust, ozone, bg_str):
         try:
             sky = nt.nodes.new("ShaderNodeTexSky")
-            sky.location = (-160, 0)
             if hasattr(sky, "sky_type"):
                 try:
                     sky.sky_type = "NISHITA"
@@ -1260,50 +1993,241 @@ def _apply_lighting_preset(preset_key):
             bg.inputs["Strength"].default_value = 1.0
 
     if preset_key == "golden_hour":
-        _setup_nishita(8.0, 35.0, 1.6, 2.2, 1.2, 0.85)
-        _spawn_light("BF_Light_Sun", "SUN", 4.5, (1.0, 0.72, 0.38), (0, 0, 12), (82, 0, 35))
-        return True, "Lighting: Golden hour (Nishita + Sun 4.5)"
-
+        _nishita(8.0, 35.0, 1.6, 2.2, 1.2, 0.85)
+        _spawn("BF_Light_Sun", "SUN", 4.5, (1.0, 0.72, 0.38), (0, 0, 12), (82, 0, 35))
+        return True, "Golden Hour (Nishita + Sun 4.5)"
     if preset_key == "sunset":
-        _setup_nishita(2.8, 52.0, 2.1, 3.4, 2.0, 0.75)
-        _spawn_light("BF_Light_Sun", "SUN", 4.5, (1.0, 0.45, 0.18), (0, 0, 12), (87, 0, 52))
-        return True, "Lighting: Sunset (Nishita + Sun 4.5)"
-
+        _nishita(2.8, 52.0, 2.1, 3.4, 2.0, 0.75)
+        _spawn("BF_Light_Sun", "SUN", 4.5, (1.0, 0.45, 0.18), (0, 0, 12), (87, 0, 52))
+        return True, "Sunset (Nishita + Sun 4.5)"
     if preset_key == "daylight":
-        _setup_nishita(52.0, 20.0, 1.0, 1.0, 1.0, 1.0)
-        _spawn_light("BF_Light_Sun", "SUN", 4.5, (1.0, 0.97, 0.92), (0, 0, 14), (38, 0, 20))
-        return True, "Lighting: Daylight (Nishita + Sun 4.5)"
-
+        _nishita(52.0, 20.0, 1.0, 1.0, 1.0, 1.0)
+        _spawn("BF_Light_Sun", "SUN", 4.5, (1.0, 0.97, 0.92), (0, 0, 14), (38, 0, 20))
+        return True, "Daylight (Nishita + Sun 4.5)"
     if preset_key == "night":
         bg.inputs["Color"].default_value = (0.008, 0.014, 0.036, 1.0)
         bg.inputs["Strength"].default_value = 0.35
-        _spawn_light("BF_Light_NightRim", "SUN", 0.6, (0.45, 0.58, 0.95), (0, 0, 12), (45, 0, 120))
-        return True, "Lighting: Night sky"
-
+        _spawn("BF_Light_NightRim", "SUN", 0.6, (0.45, 0.58, 0.95), (0, 0, 12), (45, 0, 120))
+        return True, "Night Sky"
     if preset_key == "moonlight":
         bg.inputs["Color"].default_value = (0.014, 0.028, 0.062, 1.0)
         bg.inputs["Strength"].default_value = 0.55
-        _spawn_light("BF_Light_Moon", "SUN", 1.8, (0.72, 0.85, 1.0), (0, 0, 14), (42, 0, -40))
-        return True, "Lighting: Moonlight"
-
+        _spawn("BF_Light_Moon", "SUN", 1.8, (0.72, 0.85, 1.0), (0, 0, 14), (42, 0, -40))
+        return True, "Moonlight"
     if preset_key == "studio":
         bg.inputs["Color"].default_value = (0.075, 0.08, 0.09, 1.0)
         bg.inputs["Strength"].default_value = 0.5
-        _spawn_light("BF_Light_StudioKey", "AREA", 420.0, (1.0, 0.96, 0.90), (5.0, -5.0, 6.0), (52, 0, 42), size=3.5)
-        _spawn_light("BF_Light_StudioFill", "AREA", 180.0, (0.82, 0.90, 1.0), (-5.5, -3.5, 4.0), (62, 0, -52), size=4.0)
-        _spawn_light("BF_Light_StudioRim", "AREA", 260.0, (1.0, 0.98, 0.95), (0.0, 6.0, 5.5), (-55, 0, 0), size=3.0)
-        return True, "Lighting: Studio 3-point rig"
+        _spawn("BF_Light_StudioKey", "AREA", 420.0, (1.0, 0.96, 0.90), (5.0, -5.0, 6.0), (52, 0, 42), 3.5)
+        _spawn("BF_Light_StudioFill", "AREA", 180.0, (0.82, 0.90, 1.0), (-5.5, -3.5, 4.0), (62, 0, -52), 4.0)
+        _spawn("BF_Light_StudioRim", "AREA", 260.0, (1.0, 0.98, 0.95), (0.0, 6.0, 5.5), (-55, 0, 0), 3.0)
+        return True, "Studio 3-Point Lights"
+    return False, ""
 
-    return False, "Unknown lighting preset"
+
+def _v18_apply_boolean_clean(ctx, target, cutter, operation="DIFFERENCE"):
+    _v18_ensure_object_mode(ctx)
+    if target is None or cutter is None or target == cutter:
+        return False, "Need target & cutter"
+    if target.type != "MESH" or cutter.type != "MESH":
+        return False, "Boolean needs MESH"
+    mod = target.modifiers.new(name="BF_Boolean", type="BOOLEAN")
+    mod.operation = operation
+    mod.object = cutter
+    try:
+        mod.solver = "EXACT"
+    except Exception:
+        pass
+    applied = False
+    _v18_set_active(ctx, target, exclusive=True)
+    try:
+        deps = ctx.evaluated_depsgraph_get()
+        eval_obj = target.evaluated_get(deps)
+        new_mesh = bpy.data.meshes.new_from_object(eval_obj, preserve_all_data_layers=True, depsgraph=deps)
+        old_mesh = target.data
+        target.modifiers.remove(mod)
+        target.data = new_mesh
+        if old_mesh and old_mesh.users == 0:
+            bpy.data.meshes.remove(old_mesh)
+        applied = True
+    except Exception:
+        try:
+            bpy.ops.object.modifier_apply(modifier=mod.name)
+            applied = True
+        except Exception:
+            applied = False
+    try:
+        cm = cutter.data
+        bpy.data.objects.remove(cutter, do_unlink=True)
+        if cm and cm.users == 0:
+            bpy.data.meshes.remove(cm)
+    except Exception:
+        pass
+    _v18_set_active(ctx, target, exclusive=True)
+    if applied:
+        _push_undo("Boolean " + operation.title())
+    return applied, (f"Boolean {operation.lower()} applied" if applied else "Boolean failed")
 
 
-# ==============================================================================
-# LIVE HIGHLIGHT GLOW & NON-DESTRUCTIVE SINGLE-OBJECT IN-PLACE REBUILD
-# ==============================================================================
+def _v18_smart_cut(ctx, cmd_low):
+    target = ctx.active_object
+    if target is None or target.type != "MESH":
+        ms = [o for o in bpy.data.objects if o.type == "MESH"]
+        target = ms[-1] if ms else None
+    if target is None or target.type != "MESH":
+        return False, "Select a mesh before cutting"
+    shape = "cylinder" if "cylinder" in cmd_low else ("sphere" if "sphere" in cmd_low else "cube")
+    bmin, bmax = _world_bbox(target)
+    center = (bmin + bmax) * 0.5
+    dims = target.dimensions
+    min_dim = max(0.2, min(dims.x, dims.y, dims.z))
+    custom_at = _v18_parse_vec3_after(cmd_low, "at")
+    cutter_loc = Vector(custom_at) if custom_at else center.copy()
+    offset = _v18_parse_vec3_after(cmd_low, "offset")
+    if offset:
+        cutter_loc += Vector(offset)
+    bm = bmesh.new()
+    if shape == "cube":
+        bmesh.ops.create_cube(bm, size=_v18_parse_float(cmd_low, "size", min_dim * 0.62))
+    elif shape == "cylinder":
+        rad = _v18_parse_float(cmd_low, "radius", min_dim * 0.34)
+        depth = _v18_parse_float(cmd_low, "depth", max(dims.z, min_dim) * 1.35)
+        bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=28, radius1=rad, radius2=rad, depth=depth)
+    else:
+        bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=16, radius=_v18_parse_float(cmd_low, "radius", min_dim * 0.45))
+    cutter = _v18_link_bm(ctx, "__BF_Cutter__", bm, loc=cutter_loc, smooth=False)
+    w = _v18_parse_float(cmd_low, "width", -1.0)
+    h = _v18_parse_float(cmd_low, "height", -1.0)
+    d = _v18_parse_float(cmd_low, "length", -1.0)
+    if w > 0: cutter.dimensions.x = w
+    if d > 0: cutter.dimensions.y = d
+    if h > 0: cutter.dimensions.z = h
+    ctx.view_layer.update()
+    return _v18_apply_boolean_clean(ctx, target, cutter, operation="DIFFERENCE")
 
-def _clear_highlight():
+
+def _v18_create_curved_pipe(ctx, cmd_low):
+    _v18_ensure_object_mode(ctx)
+    tube_r = max(0.02, _v18_parse_float(cmd_low, "radius", 0.16))
+    bend_r = max(tube_r + 0.05, _v18_parse_float(cmd_low, "bend", _v18_parse_float(cmd_low, "length", 1.2)))
+    angle_deg = max(15.0, min(360.0, _v18_parse_float(cmd_low, "angle", 90.0)))
+    arc_segs = max(6, min(64, _v18_parse_int(cmd_low, "segments", 20)))
+    ring_segs = max(6, min(32, _v18_parse_int(cmd_low, "rings", 16)))
+    bm = bmesh.new()
+    angle_rad = math.radians(angle_deg)
+    rings = []
+    for i in range(arc_segs + 1):
+        theta = (i / float(arc_segs)) * angle_rad
+        cx = bend_r * math.cos(theta) - bend_r
+        cz = bend_r * math.sin(theta)
+        rx, rz = math.cos(theta), math.sin(theta)
+        ring = []
+        for j in range(ring_segs):
+            phi = 2.0 * math.pi * j / float(ring_segs)
+            cp, sp = math.cos(phi), math.sin(phi)
+            ring.append(bm.verts.new((cx + tube_r * cp * rx, tube_r * sp, cz + tube_r * cp * rz)))
+        rings.append(ring)
+    for i in range(arc_segs):
+        r0, r1 = rings[i], rings[i + 1]
+        for j in range(ring_segs):
+            jn = (j + 1) % ring_segs
+            bm.faces.new((r0[j], r0[jn], r1[jn], r1[j]))
+    if angle_deg < 359.0:
+        bm.faces.new(list(reversed(rings[0])))
+        bm.faces.new(list(rings[-1]))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    loc = _v18_parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 0.0)
+    obj = _v18_link_bm(ctx, "CurvedPipe", bm, loc=loc, smooth=True)
+    _push_undo("Add Curved Pipe")
+    return True, "Added " + obj.name
+
+
+def _v18_create_arch(ctx, cmd_low):
+    _v18_ensure_object_mode(ctx)
+    width = max(0.4, _v18_parse_float(cmd_low, "width", 2.4))
+    height = max(0.6, _v18_parse_float(cmd_low, "height", 2.8))
+    depth = max(0.1, _v18_parse_float(cmd_low, "depth", 0.6))
+    thick = max(0.08, min(width * 0.4, _v18_parse_float(cmd_low, "thickness", 0.36)))
+    segs = max(6, min(48, _v18_parse_int(cmd_low, "segments", 16)))
+    outer_r = width * 0.5
+    inner_r = max(0.1, outer_r - thick)
+    pillar_h = max(0.2, height - outer_r)
+    hy = depth * 0.5
+    bm = bmesh.new()
+
+    def _prism(x0, x1, z0, z1):
+        v = [
+            bm.verts.new((x0, -hy, z0)), bm.verts.new((x1, -hy, z0)),
+            bm.verts.new((x1, -hy, z1)), bm.verts.new((x0, -hy, z1)),
+            bm.verts.new((x0, hy, z0)), bm.verts.new((x1, hy, z0)),
+            bm.verts.new((x1, hy, z1)), bm.verts.new((x0, hy, z1)),
+        ]
+        bm.faces.new((v[0], v[1], v[2], v[3]))
+        bm.faces.new((v[5], v[4], v[7], v[6]))
+        bm.faces.new((v[4], v[0], v[3], v[7]))
+        bm.faces.new((v[1], v[5], v[6], v[2]))
+        bm.faces.new((v[3], v[2], v[6], v[7]))
+        bm.faces.new((v[4], v[5], v[1], v[0]))
+
+    _prism(-outer_r, -inner_r, 0.0, pillar_h)
+    _prism(inner_r, outer_r, 0.0, pillar_h)
+    rings = []
+    for i in range(segs + 1):
+        ang = math.pi * (1.0 - i / float(segs))
+        ca, sa = math.cos(ang), math.sin(ang)
+        ix, iz = inner_r * ca, pillar_h + inner_r * sa
+        ox, oz = outer_r * ca, pillar_h + outer_r * sa
+        rings.append((
+            bm.verts.new((ix, -hy, iz)), bm.verts.new((ox, -hy, oz)),
+            bm.verts.new((ox, hy, oz)), bm.verts.new((ix, hy, iz)),
+        ))
+    for i in range(segs):
+        a, b = rings[i], rings[i + 1]
+        for k in range(4):
+            kn = (k + 1) % 4
+            bm.faces.new((a[k], a[kn], b[kn], b[k]))
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-4)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    loc = _v18_parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 0.0)
+    obj = _v18_link_bm(ctx, "Arch", bm, loc=loc, smooth=False)
+    _push_undo("Add Arch")
+    return True, "Added " + obj.name
+
+
+def _v18_create_stairs(ctx, cmd_low):
+    _v18_ensure_object_mode(ctx)
+    m_num = re.search(r"\bstairs\s+(\d+)", cmd_low)
+    n_steps = int(m_num.group(1)) if m_num else _v18_parse_int(cmd_low, "steps", 10)
+    n_steps = max(1, min(200, n_steps))
+    width = max(0.2, _v18_parse_float(cmd_low, "width", 1.4))
+    step_h = max(0.05, _v18_parse_float(cmd_low, "height", 0.18))
+    step_d = max(0.08, _v18_parse_float(cmd_low, "depth", 0.28))
+    bm = bmesh.new()
+    hw = width * 0.5
+    for i in range(n_steps):
+        y0, y1, z0, z1 = i * step_d, (i + 1) * step_d, 0.0, (i + 1) * step_h
+        v = [
+            bm.verts.new((-hw, y0, z0)), bm.verts.new((hw, y0, z0)),
+            bm.verts.new((hw, y1, z0)), bm.verts.new((-hw, y1, z0)),
+            bm.verts.new((-hw, y0, z1)), bm.verts.new((hw, y0, z1)),
+            bm.verts.new((hw, y1, z1)), bm.verts.new((-hw, y1, z1)),
+        ]
+        bm.faces.new((v[0], v[3], v[2], v[1]))
+        bm.faces.new((v[4], v[5], v[6], v[7]))
+        bm.faces.new((v[0], v[1], v[5], v[4]))
+        bm.faces.new((v[2], v[3], v[7], v[6]))
+        bm.faces.new((v[0], v[4], v[7], v[3]))
+        bm.faces.new((v[1], v[2], v[6], v[5]))
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-4)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    loc = _v18_parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 0.0)
+    obj = _v18_link_bm(ctx, "Stairs", bm, loc=loc, smooth=False)
+    _push_undo("Add Stairs")
+    return True, f"Added {obj.name} ({n_steps})"
+
+
+def _v18_clear_highlight():
     obj_name = _HIGHLIGHT_STATE.get("obj_name")
-    if not obj_name or bpy is None:
+    if not obj_name:
         _HIGHLIGHT_STATE["obj_name"] = None
         return
     obj = bpy.data.objects.get(obj_name)
@@ -1317,9 +2241,8 @@ def _clear_highlight():
             orig_mats = _HIGHLIGHT_STATE.get("orig_mats")
             if orig_mats is not None and hasattr(obj.data, "materials"):
                 obj.data.materials.clear()
-                for m_name in orig_mats:
-                    m = bpy.data.materials.get(m_name) if m_name else None
-                    obj.data.materials.append(m)
+                for mn in orig_mats:
+                    obj.data.materials.append(bpy.data.materials.get(mn) if mn else None)
                 obj.active_material_index = _HIGHLIGHT_STATE.get("orig_active_idx", 0)
         except Exception:
             pass
@@ -1328,23 +2251,11 @@ def _clear_highlight():
     _HIGHLIGHT_STATE["orig_mats"] = None
 
 
-def _get_or_create_highlight_mat():
-    mat = bpy.data.materials.get("__BF_HIGHLIGHT_GLOW__")
-    if mat is None:
-        mat, nt, bsdf = _fresh_pbr_mat("__BF_HIGHLIGHT_GLOW__")
-        _set_socket(bsdf, ("Base Color",), (0.10, 0.58, 1.0, 1.0))
-        _set_socket(bsdf, ("Emission Color", "Emission"), (0.12, 0.62, 1.0, 1.0))
-        _set_socket(bsdf, ("Emission Strength",), 5.5)
-        _set_socket(bsdf, ("Roughness",), 0.2)
-    return mat
-
-
-def _highlight_object(obj_name):
-    if bpy is None or not obj_name:
-        return False, "No object name to highlight"
-    _clear_highlight()
-    _ensure_object_mode()
-
+def _v18_highlight_object(ctx, obj_name):
+    if not obj_name:
+        return False, "No object name"
+    _v18_clear_highlight()
+    _v18_ensure_object_mode(ctx)
     obj = bpy.data.objects.get(obj_name)
     if obj is None:
         for o in bpy.data.objects:
@@ -1352,9 +2263,8 @@ def _highlight_object(obj_name):
                 obj = o
                 break
     if obj is None:
-        return False, "Object not found: " + str(obj_name)
-
-    _set_active_and_select(obj, exclusive=True)
+        return False, "Not found: " + str(obj_name)
+    _v18_set_active(ctx, obj, exclusive=True)
     _HIGHLIGHT_STATE["obj_name"] = obj.name
     try:
         _HIGHLIGHT_STATE["orig_color"] = tuple(obj.color)
@@ -1365,58 +2275,59 @@ def _highlight_object(obj_name):
         if hasattr(obj.data, "materials"):
             _HIGHLIGHT_STATE["orig_mats"] = [m.name if m else None for m in obj.data.materials]
             _HIGHLIGHT_STATE["orig_active_idx"] = obj.active_material_index
-            hl_mat = _get_or_create_highlight_mat()
-            if len(obj.data.materials) == 0:
-                obj.data.materials.append(hl_mat)
-            else:
-                obj.data.materials[0] = hl_mat
+            hl = bpy.data.materials.get("__BF_HIGHLIGHT_GLOW__")
+            if hl is None:
+                hl, _, bsdf = _v18_fresh_pbr("__BF_HIGHLIGHT_GLOW__")
+                _v18_set_socket(bsdf, ("Base Color",), (0.10, 0.58, 1.0, 1.0))
+                _v18_set_socket(bsdf, ("Emission Color", "Emission"), (0.12, 0.62, 1.0, 1.0))
+                _v18_set_socket(bsdf, ("Emission Strength",), 5.5)
+                _v18_set_socket(bsdf, ("Roughness",), 0.2)
+            _v18_assign_mat(obj, hl)
     except Exception:
         pass
-
-    bpy.context.view_layer.update()
-    _write_status("Editing & Glowing: " + obj.name)
-    return True, "Highlighted " + obj.name
+    ctx.view_layer.update()
+    return True, "Glowing: " + obj.name
 
 
-def _rebuild_single_object(obj_name, recipe_cmds, edited_step_id=-1):
-    if bpy is None:
-        return False, "Blender context unavailable", ""
-    _clear_highlight()
-    _ensure_object_mode()
-
+def _v18_rebuild_single_object(ctx, area, obj_name, recipe_cmds, edited_step_id=-1):
+    _v18_clear_highlight()
+    _v18_ensure_object_mode(ctx)
     target = bpy.data.objects.get(obj_name)
     if target is None:
         for o in bpy.data.objects:
             if o.name.lower() == str(obj_name).lower():
                 target = o
                 break
-
     orig_name = target.name if target else str(obj_name)
-    orig_cols = list(target.users_collection) if target else [bpy.context.collection]
+    orig_cols = list(target.users_collection) if target else [ctx.collection]
     orig_parent = target.parent if target else None
     orig_children = list(target.children) if target else []
 
     if target is not None:
         old_data = target.data
         bpy.data.objects.remove(target, do_unlink=True)
-        if old_data and getattr(old_data, "users", 1) == 0:
+        if old_data and getattr(old_data, "users", 1) == 0 and isinstance(old_data, bpy.types.Mesh):
             try:
-                if isinstance(old_data, bpy.types.Mesh):
-                    bpy.data.meshes.remove(old_data)
+                bpy.data.meshes.remove(old_data)
             except Exception:
                 pass
 
+    prev_active = _BATCH_STATE["active"]
+    _BATCH_STATE["active"] = True
     rebuilt = None
     ran = 0
-    for r_cmd in recipe_cmds:
-        c_str = str(r_cmd).strip()
-        if not c_str:
-            continue
-        ok, _msg, cur_obj = _execute_natural_core(c_str, record_recipe=False, step_id=-1)
-        if cur_obj is not None:
-            rebuilt = cur_obj
-        if ok:
-            ran += 1
+    try:
+        for r_cmd in recipe_cmds:
+            c_str = str(r_cmd).strip()
+            if not c_str:
+                continue
+            ok, _lbl = _exec_natural_operator(ctx, area, c_str)
+            if ctx.active_object is not None:
+                rebuilt = ctx.active_object
+            if ok:
+                ran += 1
+    finally:
+        _BATCH_STATE["active"] = prev_active
 
     if rebuilt is not None:
         rebuilt.name = orig_name
@@ -1442,796 +2353,602 @@ def _rebuild_single_object(obj_name, recipe_cmds, edited_step_id=-1):
                 ch.parent = rebuilt
             except Exception:
                 pass
-
-        new_recipe_objs = [{"step_id": -1, "cmd": str(c).strip()} for c in recipe_cmds if str(c).strip()]
-        try:
-            rebuilt["bf_recipe_json"] = json.dumps(new_recipe_objs, ensure_ascii=False)
-        except Exception:
-            pass
-        _RECIPES_CACHE[rebuilt.name] = new_recipe_objs
-        _save_recipes_disk()
-        _set_active_and_select(rebuilt, exclusive=True)
-
-    bpy.context.view_layer.update()
-    try:
-        bpy.ops.ed.undo_push(message="BF Rebuild " + orig_name)
-    except Exception:
-        pass
-
-    msg = "Rebuilt " + orig_name + " (" + str(ran) + "/" + str(len(recipe_cmds)) + " steps)"
-    _write_status(msg)
-    _emit_step_ack(edited_step_id, "rebuild", orig_name, "REBUILD", rebuilt is not None, msg, len(recipe_cmds))
-    return rebuilt is not None, msg, orig_name
+        _v18_set_active(ctx, rebuilt, exclusive=True)
+    ctx.view_layer.update()
+    _push_undo("Rebuild " + orig_name)
+    msg = f"Rebuilt {orig_name} ({ran}/{len(recipe_cmds)})"
+    _v18_emit_step_ack(edited_step_id, "rebuild", orig_name, "REBUILD", rebuilt is not None, msg)
+    return rebuilt is not None, msg
 
 
-# ==============================================================================
-# LAYER 5: UNIVERSAL NATURAL COMMAND ENGINE (V17 + V18 RNA + BMESH)
-# ==============================================================================
+def _v18_exec_extensions(ctx, area, raw_norm):
+    """Handles V18 commands cleanly before falling through to V17's 5-layer engine."""
+    cmd_low = raw_norm.lower().strip()
+    obj = ctx.active_object
 
-def _execute_natural_core(raw_cmd, record_recipe=True, step_id=-1):
-    cmd_norm = normalize_and_fix_typos(raw_cmd)
-    cmd_low = cmd_norm.lower().strip()
-    if not cmd_low:
-        return False, "Empty command", _get_active_obj()
-
-    obj = _get_active_obj()
-
-    # 1. Clear scene / undo / redo / Frame All
+    # 1. Clear Scene
     if cmd_low in ("clear scene", "delete all", "reset scene", "new scene"):
-        _clear_highlight()
-        _ensure_object_mode()
+        _v18_clear_highlight()
+        _v18_ensure_object_mode(ctx)
         for o in list(bpy.data.objects):
             if o.type in ("MESH", "CURVE", "EMPTY", "TEXT", "LIGHT"):
                 bpy.data.objects.remove(o, do_unlink=True)
-        _prune_orphans()
-        return True, "Scene cleared", None
+        _v18_prune_orphans()
+        _push_undo("Clear Scene")
+        return True, "Scene Cleared"
 
-    if cmd_low == "undo":
-        try:
-            bpy.ops.ed.undo()
-            return True, "Undo", _get_active_obj()
-        except Exception as e:
-            return False, "Undo failed: " + str(e), _get_active_obj()
-
-    if cmd_low == "redo":
-        try:
-            bpy.ops.ed.redo()
-            return True, "Redo", _get_active_obj()
-        except Exception as e:
-            return False, "Redo failed: " + str(e), _get_active_obj()
-
-    if cmd_low in ("frame all", "view all", "fit all", "zoom all"):
-        try:
-            for area in bpy.context.screen.areas:
-                if area.type == "VIEW_3D":
-                    reg = next((r for r in area.regions if r.type == "WINDOW"), None)
-                    if reg is not None:
-                        with bpy.context.temp_override(area=area, region=reg):
-                            bpy.ops.view3d.view_all(center=False)
-                    break
-        except Exception:
-            pass
-        return True, "Frame All", obj
-
-    # 2. Sky & World Lighting Presets
-    if "golden hour" in cmd_low:
-        ok, msg = _apply_lighting_preset("golden_hour")
-        return ok, msg, obj
-    if "sunset" in cmd_low:
-        ok, msg = _apply_lighting_preset("sunset")
-        return ok, msg, obj
-    if "daylight" in cmd_low or "day light" in cmd_low:
-        ok, msg = _apply_lighting_preset("daylight")
-        return ok, msg, obj
-    if "moonlight" in cmd_low or "moon light" in cmd_low:
-        ok, msg = _apply_lighting_preset("moonlight")
-        return ok, msg, obj
-    if cmd_low in ("night", "night sky", "night light", "night lighting") or "set night" in cmd_low:
-        ok, msg = _apply_lighting_preset("night")
-        return ok, msg, obj
-    if "studio light" in cmd_low or cmd_low == "studio":
-        ok, msg = _apply_lighting_preset("studio")
-        return ok, msg, obj
-
-    # 2b. Lights & Camera (V17: "Add sun", "Add camera")
-    if re.match(r"^(?:add|create|spawn)\s+(?:a\s+)?sun\b", cmd_low):
-        energy = _parse_float(cmd_low, "energy", 4.5)
-        loc = _parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 12.0)
-        lobj = _spawn_light("Sun", "SUN", energy, (1.0, 0.96, 0.90), loc, (45.0, 0.0, 35.0))
-        _set_active_and_select(lobj, exclusive=True)
-        return True, "Added Sun", lobj
-
-    if re.match(r"^(?:add|create|spawn)\s+(?:a\s+)?(?:point\s+)?light\b", cmd_low):
-        energy = _parse_float(cmd_low, "energy", 250.0)
-        loc = _parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 5.0)
-        lobj = _spawn_light("PointLight", "POINT", energy, (1.0, 0.96, 0.92), loc, (0.0, 0.0, 0.0))
-        _set_active_and_select(lobj, exclusive=True)
-        return True, "Added Light", lobj
-
-    # 3. Architectural / Special Primitives (Curved Pipe, Arch, Stairs N)
-    if "curved pipe" in cmd_low:
-        new_obj = _create_curved_pipe(cmd_low)
-        if record_recipe:
-            _record_recipe_step(new_obj, cmd_norm, step_id)
-        return True, "Created " + new_obj.name, new_obj
-
-    if re.search(r"\b(?:add|create|make)\s+arch\b", cmd_low) or cmd_low.startswith("arch"):
-        new_obj = _create_arch(cmd_low)
-        if record_recipe:
-            _record_recipe_step(new_obj, cmd_norm, step_id)
-        return True, "Created " + new_obj.name, new_obj
-
-    if re.search(r"\b(?:add|create|make)\s+stairs\b", cmd_low) or cmd_low.startswith("stairs"):
-        new_obj = _create_stairs(cmd_low)
-        if record_recipe:
-            _record_recipe_step(new_obj, cmd_norm, step_id)
-        return True, "Created " + new_obj.name, new_obj
-
-    # 4. Smart 1-Command Boolean Cutter & Booleans
-    if "cut with" in cmd_low:
-        ok, msg, res_obj = _smart_cut_with_primitive(cmd_low)
-        if ok and record_recipe and res_obj is not None:
-            _record_recipe_step(res_obj, cmd_norm, step_id)
-        return ok, msg, res_obj
-
-    if cmd_low.startswith("boolean ") or re.search(r"\bboolean\s+(subtract|difference|union|intersect)\b", cmd_low):
-        ok, msg, res_obj = _handle_boolean_command(cmd_low)
-        if ok and record_recipe and res_obj is not None:
-            _record_recipe_step(res_obj, cmd_norm, step_id)
-        return ok, msg, res_obj
-
-    # 5. Standard Primitives
-    m_add = re.match(r"^(?:add|create|spawn|make)\s+(?:a\s+|an\s+)?(uv\s*sphere|ico\s*sphere|cube|sphere|cylinder|cone|torus|plane|grid|circle|monkey|suzanne)\b", cmd_low)
-    if m_add:
-        raw_kind = m_add.group(1).replace(" ", "")
-        if raw_kind in ("uvsphere",):
-            raw_kind = "sphere"
-        elif raw_kind == "suzanne":
-            raw_kind = "monkey"
-        new_obj = _create_primitive(raw_kind, cmd_low)
-        if record_recipe:
-            _record_recipe_step(new_obj, cmd_norm, step_id)
-        return True, "Added " + new_obj.name, new_obj
-
-    # 6. Glow Emission Materials ("Glow orange", "Glow cyan 12", etc.)
-    m_glow = re.search(r"\b(?:glow|emission|emissive)\s+([a-z]+)(?:\s+(\d+(?:\.\d+)?))?", cmd_low)
-    if m_glow and obj is not None:
-        g_col = m_glow.group(1)
-        g_str = float(m_glow.group(2)) if m_glow.group(2) else 8.0
-        if g_col in GLOW_COLORS:
-            ok, msg = _apply_glow_material(obj, g_col, g_str)
-            if ok and record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return ok, msg, obj
-
-    # 7. Procedural PBR Materials (stone, wood, water, brick, marble, grass)
-    for pbr_kind in ("stone", "wood", "water", "brick", "marble", "grass"):
-        if re.search(r"\b(?:material|mat|pbr|texture|color|colour|make|set|apply)?\s*" + pbr_kind + r"\b", cmd_low) and (
-            cmd_low == pbr_kind or any(w in cmd_low for w in ("material", "color", "colour", "pbr", "texture", "make ", "set ", "apply "))
-        ):
-            if obj is None:
-                return False, "Select an object for " + pbr_kind + " material", None
-            ok, msg = _apply_procedural_pbr(obj, pbr_kind)
-            if ok and record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return ok, msg, obj
-
-    # 8. Basic Color / Metal / Glass Materials ("Material gold", "Color gold", etc.)
-    for col_key in BASIC_COLORS:
-        if cmd_low == col_key or re.search(r"\b(?:material|color|colour|paint|make|set)\s+" + col_key + r"\b", cmd_low):
-            if obj is None:
-                return False, "Select an object for material " + col_key, None
-            ok, msg = _apply_basic_material(obj, col_key)
-            if ok and record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return ok, msg, obj
-
-    # 9. Object Selection / Rename / Duplicate / Delete / Shading
-    m_sel = re.match(r"^select\s+(.+)$", cmd_norm.strip(), re.IGNORECASE)
-    if m_sel:
-        target_name = m_sel.group(1).strip()
-        if target_name.lower() == "all":
-            for o in bpy.context.view_layer.objects:
-                o.select_set(True)
-            return True, "Selected all", _get_active_obj()
-        for o in bpy.data.objects:
-            if o.name.lower() == target_name.lower():
-                _set_active_and_select(o, exclusive=True)
-                return True, "Selected " + o.name, o
-        return False, "Object not found: " + target_name, obj
-
-    if cmd_low in ("deselect", "deselect all"):
-        for o in bpy.context.view_layer.objects:
-            o.select_set(False)
-        return True, "Deselected all", None
-
-    m_ren = re.match(r"^rename\s+(?:to\s+)?(.+)$", cmd_norm.strip(), re.IGNORECASE)
+    # 2. Rename <NewName> (bare "rename" falls through to V17 TOPBAR_PT_name panel)
+    m_ren = re.match(r"^rename\s+(?:to\s+)?(.+)$", raw_norm.strip(), re.IGNORECASE)
     if m_ren and obj is not None:
-        old_n = obj.name
         new_n = m_ren.group(1).strip()
-        obj.name = new_n
-        if old_n in _RECIPES_CACHE:
-            _RECIPES_CACHE[obj.name] = _RECIPES_CACHE.pop(old_n)
-        if record_recipe:
-            _record_recipe_step(obj, cmd_norm, step_id)
-        return True, "Renamed to " + obj.name, obj
+        if new_n:
+            old_n = obj.name
+            obj.name = new_n
+            if old_n in _RECIPES_CACHE:
+                _RECIPES_CACHE[obj.name] = _RECIPES_CACHE.pop(old_n)
+            _push_undo("Rename " + obj.name)
+            return True, "Renamed: " + obj.name
 
-    if cmd_low.startswith("duplicate") and obj is not None:
-        _ensure_object_mode()
-        dup = obj.copy()
-        if obj.data is not None:
-            dup.data = obj.data.copy()
-        bpy.context.collection.objects.link(dup)
-        _set_active_and_select(dup, exclusive=True)
-        vec = _parse_vec3_after(cmd_low, "at")
-        if vec:
-            dup.location = Vector(vec)
-        if record_recipe:
-            _record_recipe_step(dup, cmd_norm, step_id)
-        return True, "Duplicated -> " + dup.name, dup
+    # 3. Sky & World Lighting Presets
+    if "golden hour" in cmd_low:
+        return _v18_apply_lighting_preset(ctx, "golden_hour")
+    if "sunset" in cmd_low:
+        return _v18_apply_lighting_preset(ctx, "sunset")
+    if "daylight" in cmd_low or "day light" in cmd_low:
+        return _v18_apply_lighting_preset(ctx, "daylight")
+    if "moonlight" in cmd_low or "moon light" in cmd_low:
+        return _v18_apply_lighting_preset(ctx, "moonlight")
+    if cmd_low in ("night", "night sky", "night light", "night lighting") or "set night" in cmd_low:
+        return _v18_apply_lighting_preset(ctx, "night")
+    if "studio light" in cmd_low or cmd_low == "studio":
+        return _v18_apply_lighting_preset(ctx, "studio")
 
-    if cmd_low in ("delete", "remove", "delete selected") and obj is not None:
-        _ensure_object_mode()
-        name_del = obj.name
-        old_mesh = obj.data
-        bpy.data.objects.remove(obj, do_unlink=True)
-        if old_mesh and getattr(old_mesh, "users", 1) == 0 and isinstance(old_mesh, bpy.types.Mesh):
-            bpy.data.meshes.remove(old_mesh)
-        return True, "Deleted " + name_del, _get_active_obj()
+    # 4. Architectural Primitives: Curved Pipe, Arch, Stairs N
+    if "curved pipe" in cmd_low:
+        return _v18_create_curved_pipe(ctx, cmd_low)
+    if re.search(r"\b(?:add|create|make)\s+arch\b", cmd_low) or cmd_low.startswith("arch"):
+        return _v18_create_arch(ctx, cmd_low)
+    if re.search(r"\b(?:add|create|make)\s+stairs\b", cmd_low) or cmd_low.startswith("stairs"):
+        return _v18_create_stairs(ctx, cmd_low)
 
-    if "shade smooth" in cmd_low or cmd_low == "smooth":
-        if obj is not None and obj.type == "MESH":
-            for p in obj.data.polygons:
-                p.use_smooth = True
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Shaded smooth: " + obj.name, obj
+    # 5. Smart 1-Command Boolean Cutter & Booleans
+    if "cut with" in cmd_low:
+        return _v18_smart_cut(ctx, cmd_low)
+    if cmd_low.startswith("boolean ") or re.search(r"\bboolean\s+(subtract|difference|union|intersect)\b", cmd_low):
+        op = "UNION" if "union" in cmd_low else ("INTERSECT" if "intersect" in cmd_low else "DIFFERENCE")
+        if obj is None:
+            return False, "Select target mesh"
+        cutter = None
+        m_bn = re.search(r"boolean\s+(?:subtract|difference|union|intersect)\s+([a-zA-Z0-9_.-]+)", cmd_low)
+        if m_bn:
+            cn = m_bn.group(1).lower()
+            for o in bpy.data.objects:
+                if o.name.lower() == cn and o != obj:
+                    cutter = o
+                    break
+        if cutter is None:
+            for o in ctx.selected_objects:
+                if o != obj and o.type == "MESH":
+                    cutter = o
+                    break
+        return _v18_apply_boolean_clean(ctx, obj, cutter, operation=op)
 
-    if "shade flat" in cmd_low or cmd_low == "flat":
-        if obj is not None and obj.type == "MESH":
-            for p in obj.data.polygons:
-                p.use_smooth = False
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Shaded flat: " + obj.name, obj
+    # 6. Parameterized Primitives ("Add cylinder radius 2 height 3 at 0 0 1", "Add cube size 3 at 0 0 2")
+    m_pp = re.match(
+        r"^(?:add|create|spawn|make)\s+(?:a\s+|an\s+)?(uv\s*sphere|ico\s*sphere|icosphere|cube|sphere|cylinder|cone|torus|plane|grid)\s+(.+)$",
+        cmd_low,
+    )
+    if m_pp and any(k in m_pp.group(2) for k in ("at ", "size", "radius", "height", "depth", "segments", "rings", "thickness", "subdivisions")):
+        _v18_ensure_object_mode(ctx)
+        kind = m_pp.group(1).replace(" ", "")
+        if kind == "uvsphere": kind = "sphere"
+        bm = bmesh.new()
+        smooth = False
+        if kind == "cube":
+            bmesh.ops.create_cube(bm, size=_v18_parse_float(cmd_low, "size", 2.0))
+        elif kind == "sphere":
+            bmesh.ops.create_uvsphere(
+                bm,
+                u_segments=max(6, min(64, _v18_parse_int(cmd_low, "segments", 24))),
+                v_segments=max(4, min(48, _v18_parse_int(cmd_low, "rings", 16))),
+                radius=_v18_parse_float(cmd_low, "radius", 1.0),
+            )
+            smooth = True
+        elif kind == "icosphere":
+            bmesh.ops.create_icosphere(
+                bm,
+                subdivisions=max(1, min(5, _v18_parse_int(cmd_low, "subdivisions", 2))),
+                radius=_v18_parse_float(cmd_low, "radius", 1.0),
+            )
+            smooth = True
+        elif kind == "cylinder":
+            rad = _v18_parse_float(cmd_low, "radius", 1.0)
+            dep = _v18_parse_float(cmd_low, "depth", _v18_parse_float(cmd_low, "height", 2.0))
+            bmesh.ops.create_cone(
+                bm, cap_ends=True, cap_tris=False,
+                segments=max(6, min(64, _v18_parse_int(cmd_low, "segments", 24))),
+                radius1=rad, radius2=rad, depth=dep,
+            )
+            smooth = True
+        elif kind == "cone":
+            rad = _v18_parse_float(cmd_low, "radius", 1.0)
+            dep = _v18_parse_float(cmd_low, "depth", _v18_parse_float(cmd_low, "height", 2.0))
+            bmesh.ops.create_cone(
+                bm, cap_ends=True, cap_tris=False,
+                segments=max(6, min(64, _v18_parse_int(cmd_low, "segments", 24))),
+                radius1=rad, radius2=0.0, depth=dep,
+            )
+            smooth = True
+        elif kind in ("plane", "grid"):
+            segs = 1 if kind == "plane" else max(2, min(64, _v18_parse_int(cmd_low, "segments", 10)))
+            bmesh.ops.create_grid(bm, x_segments=segs, y_segments=segs, size=_v18_parse_float(cmd_low, "size", 4.0) * 0.5)
+        elif kind == "torus":
+            maj_r = _v18_parse_float(cmd_low, "radius", 1.0)
+            min_r = _v18_parse_float(cmd_low, "thickness", 0.28)
+            maj_s = max(8, min(64, _v18_parse_int(cmd_low, "segments", 28)))
+            min_s = 14
+            rings = []
+            for i in range(maj_s):
+                th = 2.0 * math.pi * i / maj_s
+                ct, st = math.cos(th), math.sin(th)
+                rings.append([
+                    bm.verts.new(((maj_r + min_r * math.cos(2.0 * math.pi * j / min_s)) * ct,
+                                  (maj_r + min_r * math.cos(2.0 * math.pi * j / min_s)) * st,
+                                  min_r * math.sin(2.0 * math.pi * j / min_s)))
+                    for j in range(min_s)
+                ])
+            for i in range(maj_s):
+                r0, r1 = rings[i], rings[(i + 1) % maj_s]
+                for j in range(min_s):
+                    jn = (j + 1) % min_s
+                    bm.faces.new((r0[j], r1[j], r1[jn], r0[jn]))
+            smooth = True
+        loc = _v18_parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 0.0)
+        new_obj = _v18_link_bm(ctx, kind.capitalize(), bm, loc=loc, smooth=smooth)
+        _push_undo("Add " + new_obj.name)
+        return True, "Added " + new_obj.name
 
-    # 10. V17 Spatial Alignment & Transforms
-    if obj is not None:
-        # V17: "Apply Object Transform" / "Apply transform" / "Apply scale"
-        if "apply" in cmd_low and any(w in cmd_low for w in ("transform", "scale", "rotation", "all")):
-            _ensure_object_mode()
-            _set_active_and_select(obj, exclusive=True)
-            do_loc = "all" in cmd_low or "location" in cmd_low
-            do_rot = "all" in cmd_low or "transform" in cmd_low or "rotation" in cmd_low
-            do_scl = "all" in cmd_low or "transform" in cmd_low or "scale" in cmd_low
-            try:
-                bpy.ops.object.transform_apply(location=do_loc, rotation=do_rot, scale=do_scl)
-            except Exception:
-                if obj.type == "MESH":
-                    mat = obj.matrix_basis.copy()
-                    if not do_loc:
-                        mat.translation = (0.0, 0.0, 0.0)
-                    bm = bmesh.new()
-                    bm.from_mesh(obj.data)
-                    bmesh.ops.transform(bm, matrix=mat, verts=bm.verts)
-                    bm.normal_update()
-                    bm.to_mesh(obj.data)
-                    bm.free()
-                    if do_loc:
-                        obj.location = (0.0, 0.0, 0.0)
-                    if do_rot:
-                        obj.rotation_euler = (0.0, 0.0, 0.0)
-                    if do_scl:
-                        obj.scale = (1.0, 1.0, 1.0)
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Apply Object Transform", obj
+    # 7. Glow Emission Materials ("Glow orange", "Glow cyan 10", etc.)
+    m_gl = re.search(r"\b(?:glow|emission|emissive)\s+([a-z]+)(?:\s+(\d+(?:\.\d+)?))?", cmd_low)
+    if m_gl and obj is not None and m_gl.group(1) in _V18_GLOW_COLORS:
+        g_str = float(m_gl.group(2)) if m_gl.group(2) else 8.0
+        return _v18_apply_glow(obj, m_gl.group(1), g_str)
 
-        # V17: "On Top of <ObjName>" / "Snap on top"
-        m_top = re.match(r"^(?:snap\s+)?on\s+top(?:\s+of\s+(.+))?$", cmd_norm.strip(), re.IGNORECASE)
-        if m_top:
-            ref_name = m_top.group(1).strip() if m_top.group(1) else None
-            ref = _find_reference_object(obj, ref_name)
-            if ref is not None:
-                _rx0, _rx1, _ry0, _ry1, _rz0, rz1 = _world_bbox_bounds(ref)
-                _ox0, _ox1, _oy0, _oy1, oz0, _oz1 = _world_bbox_bounds(obj)
-                obj.location.z += (rz1 - oz0)
-                if record_recipe:
-                    _record_recipe_step(obj, cmd_norm, step_id)
-                return True, "On Top of " + ref.name, obj
+    # 8. Procedural PBR Materials (stone, wood, water, brick, marble, grass)
+    for pbr_kind in ("stone", "wood", "water", "brick", "marble", "grass"):
+        if obj is not None and (
+            cmd_low == pbr_kind
+            or re.search(r"\b(?:material|mat|pbr|texture|color|colour|make it|paint|set|apply)\s+(?:it\s+)?" + pbr_kind + r"\b", cmd_low)
+            or cmd_low == pbr_kind + " material"
+        ):
+            return _v18_apply_procedural_pbr(obj, pbr_kind)
 
-        # V17: "snap under" / "snap under <ObjName>"
-        m_under = re.match(r"^snap\s+under(?:\s+(?:of\s+)?(.+))?$", cmd_norm.strip(), re.IGNORECASE)
-        if m_under:
-            ref_name = m_under.group(1).strip() if m_under.group(1) else None
-            ref = _find_reference_object(obj, ref_name)
-            if ref is not None:
-                _rx0, _rx1, _ry0, _ry1, rz0, _rz1 = _world_bbox_bounds(ref)
-                _ox0, _ox1, _oy0, _oy1, _oz0, oz1 = _world_bbox_bounds(obj)
-                obj.location.z += (rz0 - oz1)
-                if record_recipe:
-                    _record_recipe_step(obj, cmd_norm, step_id)
-                return True, "Snap under " + ref.name, obj
-
-        if "snap to ground" in cmd_low or "drop to ground" in cmd_low or "on ground" in cmd_low:
-            _ox0, _ox1, _oy0, _oy1, min_z, _oz1 = _world_bbox_bounds(obj)
-            obj.location.z -= min_z
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Snapped " + obj.name + " to Z=0", obj
-
-        if cmd_low.startswith(("move", "grab", "translate")):
-            nums = _extract_all_numbers(cmd_low)
-            if len(nums) >= 3 and not re.search(r"\b[xyz]\b", cmd_low):
-                obj.location.x += nums[0]
-                obj.location.y += nums[1]
-                obj.location.z += nums[2]
-            else:
-                val = nums[0] if nums else 1.0
-                if re.search(r"\b(up|z)\b", cmd_low):
-                    obj.location.z += val
-                elif re.search(r"\bdown\b", cmd_low):
-                    obj.location.z -= abs(val)
-                elif re.search(r"\b(right|x)\b", cmd_low):
-                    obj.location.x += val
-                elif re.search(r"\bleft\b", cmd_low):
-                    obj.location.x -= abs(val)
-                elif re.search(r"\b(forward|y)\b", cmd_low):
-                    obj.location.y += val
-                elif re.search(r"\bback\b", cmd_low):
-                    obj.location.y -= abs(val)
-                else:
-                    obj.location.z += val
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Moved " + obj.name, obj
-
-        if cmd_low.startswith(("set location", "location", "position")):
-            nums = _extract_all_numbers(cmd_low)
-            if len(nums) >= 3:
-                obj.location = Vector((nums[0], nums[1], nums[2]))
-                if record_recipe:
-                    _record_recipe_step(obj, cmd_norm, step_id)
-                return True, "Set location " + obj.name, obj
-
-        if cmd_low.startswith("rotate"):
-            nums = _extract_all_numbers(cmd_low)
-            deg = nums[0] if nums else 45.0
-            rad = math.radians(deg)
-            if re.search(r"\bx\b", cmd_low):
-                obj.rotation_euler.x += rad
-            elif re.search(r"\by\b", cmd_low):
-                obj.rotation_euler.y += rad
-            else:
-                obj.rotation_euler.z += rad
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Rotated " + obj.name + " by " + str(deg) + " deg", obj
-
-        if cmd_low.startswith("scale"):
-            nums = _extract_all_numbers(cmd_low)
-            if len(nums) >= 3 and not re.search(r"\b[xyz]\b", cmd_low):
-                obj.scale.x *= nums[0]
-                obj.scale.y *= nums[1]
-                obj.scale.z *= nums[2]
-            else:
-                val = nums[0] if nums else 1.5
-                if re.search(r"\bx\b", cmd_low):
-                    obj.scale.x *= val
-                elif re.search(r"\by\b", cmd_low):
-                    obj.scale.y *= val
-                elif re.search(r"\bz\b", cmd_low):
-                    obj.scale.z *= val
-                else:
-                    obj.scale *= val
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Scaled " + obj.name, obj
-
-        # V17 & V18 Dimensions: "Size 0.9x0.9x3.2", "dimensions 2 3 4", "width 3", "height 2.5"
-        m_size3 = re.search(
-            r"\b(?:size|dimensions)\s+(-?\d+(?:\.\d+)?)\s*[x*, ]\s*(-?\d+(?:\.\d+)?)\s*[x*, ]\s*(-?\d+(?:\.\d+)?)",
-            cmd_low,
-        )
-        if m_size3:
-            bpy.context.view_layer.update()
-            sx, sy, sz = float(m_size3.group(1)), float(m_size3.group(2)), float(m_size3.group(3))
-            obj.dimensions = Vector((sx, sy, sz))
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Size " + str(sx) + "x" + str(sy) + "x" + str(sz), obj
-
-        if any(k in cmd_low for k in ("width", "height", "length", "depth", "dimensions")):
-            bpy.context.view_layer.update()
+    # 9. Batch-friendly Transforms ("Move x 2", "Rotate x 55", "Scale z 2", "Width 3", "Height 2")
+    if obj is not None and ctx.mode == "OBJECT":
+        m_tr = re.match(r"^(move|grab|rotate|scale)\s+([xyz])?\s*(-?\d+(?:\.\d+)?)$", cmd_low)
+        if m_tr:
+            op_map = {"move": "G", "grab": "G", "rotate": "R", "scale": "S"}
+            return _exec_transform(ctx, {
+                "op": op_map[m_tr.group(1)],
+                "axis": (m_tr.group(2) or "").upper(),
+                "value": float(m_tr.group(3)),
+            })
+        if re.match(r"^(?:width|height|length|depth)\s+\d", cmd_low):
+            ctx.view_layer.update()
+            w = _v18_parse_float(cmd_low, "width", -1.0)
+            l = _v18_parse_float(cmd_low, "length", _v18_parse_float(cmd_low, "depth", -1.0))
+            h = _v18_parse_float(cmd_low, "height", -1.0)
             changed = False
-            if "dimensions" in cmd_low:
-                nums = _extract_all_numbers(cmd_low)
-                if len(nums) >= 3:
-                    obj.dimensions = Vector((nums[0], nums[1], nums[2]))
-                    changed = True
-            else:
-                w = _parse_float(cmd_low, "width", -1.0)
-                l = _parse_float(cmd_low, "length", _parse_float(cmd_low, "depth", -1.0))
-                h = _parse_float(cmd_low, "height", -1.0)
-                if w > 0:
-                    obj.dimensions.x = w
-                    changed = True
-                if l > 0:
-                    obj.dimensions.y = l
-                    changed = True
-                if h > 0:
-                    obj.dimensions.z = h
-                    changed = True
+            if w > 0: obj.dimensions.x = w; changed = True
+            if l > 0: obj.dimensions.y = l; changed = True
+            if h > 0: obj.dimensions.z = h; changed = True
             if changed:
-                if record_recipe:
-                    _record_recipe_step(obj, cmd_norm, step_id)
-                return True, "Updated dimensions on " + obj.name, obj
+                _push_undo("Dimensions")
+                return True, "Updated Dimensions"
 
-        # 11. Modifiers & BMesh Ops (Bevel, Solidify, Subsurf, Array, Mirror, Extrude, Inset, Subdivide)
-        if "bevel" in cmd_low and obj.type == "MESH":
-            nums = _extract_all_numbers(cmd_low)
-            width_b = _parse_float(cmd_low, "width", nums[0] if nums else 0.08)
-            segs_b = max(1, min(12, _parse_int(cmd_low, "segments", 3)))
-            mod = obj.modifiers.new(name="BF_Bevel", type="BEVEL")
-            mod.width = width_b
-            mod.segments = segs_b
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Added Bevel (" + str(width_b) + ") to " + obj.name, obj
-
-        if "solidify" in cmd_low and obj.type == "MESH":
-            nums = _extract_all_numbers(cmd_low)
-            thick = _parse_float(cmd_low, "thickness", nums[0] if nums else 0.12)
-            mod = obj.modifiers.new(name="BF_Solidify", type="SOLIDIFY")
-            mod.thickness = thick
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Added Solidify to " + obj.name, obj
-
-        if ("subsurf" in cmd_low or "subdivision" in cmd_low) and obj.type == "MESH":
-            nums = _extract_all_numbers(cmd_low)
-            lvl = max(1, min(4, int(nums[0]) if nums else 2))
-            mod = obj.modifiers.new(name="BF_Subsurf", type="SUBSURF")
-            mod.levels = lvl
-            mod.render_levels = lvl
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Added Subsurf level " + str(lvl), obj
-
-        if "array" in cmd_low and obj.type == "MESH":
-            nums = _extract_all_numbers(cmd_low)
-            cnt = max(2, min(100, int(nums[0]) if nums else 4))
-            off = nums[1] if len(nums) >= 2 else 1.2
-            mod = obj.modifiers.new(name="BF_Array", type="ARRAY")
-            mod.count = cnt
-            if re.search(r"\by\b", cmd_low):
-                mod.relative_offset_displace = (0.0, off, 0.0)
-            elif re.search(r"\bz\b", cmd_low):
-                mod.relative_offset_displace = (0.0, 0.0, off)
-            else:
-                mod.relative_offset_displace = (off, 0.0, 0.0)
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Added Array x" + str(cnt), obj
-
-        if "mirror" in cmd_low and obj.type == "MESH":
-            mod = obj.modifiers.new(name="BF_Mirror", type="MIRROR")
-            mod.use_axis[0] = ("x" in cmd_low) or not any(a in cmd_low for a in ("y", "z"))
-            mod.use_axis[1] = "y" in cmd_low
-            mod.use_axis[2] = "z" in cmd_low
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Added Mirror to " + obj.name, obj
-
-        if "extrude" in cmd_low and obj.type == "MESH":
-            nums = _extract_all_numbers(cmd_low)
-            dist = nums[0] if nums else 0.5
-            bm = bmesh.new()
-            bm.from_mesh(obj.data)
-            bm.faces.ensure_lookup_table()
-            top_faces = [f for f in bm.faces if f.normal.z > 0.5] or list(bm.faces)
-            ret = bmesh.ops.extrude_face_region(bm, geom=top_faces)
-            ext_verts = [g for g in ret["geom"] if isinstance(g, bmesh.types.BMVert)]
-            bmesh.ops.translate(bm, verts=ext_verts, vec=(0.0, 0.0, dist))
-            bm.normal_update()
-            bm.to_mesh(obj.data)
-            bm.free()
-            obj.data.update()
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Extruded top faces by " + str(dist), obj
-
-        if "inset" in cmd_low and obj.type == "MESH":
-            nums = _extract_all_numbers(cmd_low)
-            thick = nums[0] if nums else 0.12
-            bm = bmesh.new()
-            bm.from_mesh(obj.data)
-            bm.faces.ensure_lookup_table()
-            top_faces = [f for f in bm.faces if f.normal.z > 0.5] or list(bm.faces)
-            bmesh.ops.inset_individual(bm, faces=top_faces, thickness=thick, depth=0.0)
-            bm.normal_update()
-            bm.to_mesh(obj.data)
-            bm.free()
-            obj.data.update()
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Inset faces by " + str(thick), obj
-
-        if "subdivide" in cmd_low and obj.type == "MESH":
-            nums = _extract_all_numbers(cmd_low)
-            cuts = max(1, min(6, int(nums[0]) if nums else 2))
-            bm = bmesh.new()
-            bm.from_mesh(obj.data)
-            bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=cuts, use_grid_fill=True)
-            bm.to_mesh(obj.data)
-            bm.free()
-            obj.data.update()
-            if record_recipe:
-                _record_recipe_step(obj, cmd_norm, step_id)
-            return True, "Subdivided " + obj.name + " (" + str(cuts) + " cuts)", obj
-
-        if cmd_low == "edit mode":
-            try:
-                bpy.ops.object.mode_set(mode="EDIT")
-                return True, "Entered Edit Mode", obj
-            except Exception as e:
-                return False, "Edit mode failed: " + str(e), obj
-
-        if cmd_low == "object mode":
-            _ensure_object_mode()
-            return True, "Entered Object Mode", obj
-
-    return False, "Unrecognized command: " + cmd_norm, obj
+    return False, ""
 
 
-# ==============================================================================
-# LAYER 2 & 3: CHUNKED FAST BATCH QUEUE + RAM-SAFE UNDO TIMER LOOP
-# ==============================================================================
+def _exec_natural_operator(ctx, area, raw_query):
+    raw_fixed = _v18_normalize_query(raw_query)
+    if not raw_fixed:
+        return False, ""
+    ok_v18, lbl_v18 = _v18_exec_extensions(ctx, area, raw_fixed)
+    if ok_v18:
+        return True, lbl_v18
 
-def _ingest_queue_file():
-    q_path = _tmp_file("bf_cmd_queue.jsonl")
-    if not os.path.exists(q_path):
-        return
-    proc_path = q_path + ".proc"
-    try:
-        os.replace(q_path, proc_path)
-    except Exception:
-        return
+    q = re.sub(r"[^a-z0-9.+-]+", " ", str(raw_fixed or "").lower()).strip()
+    if not q:
+        return False, ""
 
-    try:
-        with open(proc_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-    except Exception:
-        lines = []
-    try:
-        os.remove(proc_path)
-    except Exception:
-        pass
+    # Apply custom user JSON aliases if present
+    custom = _load_custom_aliases()
+    if q in custom:
+        q = custom[q].lower().strip()
 
-    for line in lines:
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            item = json.loads(s)
-        except Exception:
-            continue
-        if not isinstance(item, dict):
-            continue
-        itype = item.get("type", "")
-        if itype == "batch":
-            batch_id = str(item.get("batch_id", "batch"))
-            sub_items = item.get("items", [])
-            if sub_items:
-                _PENDING_QUEUE.append({
-                    "type": "_batch_start",
-                    "batch_id": batch_id,
-                    "total": len(sub_items),
-                })
-                for sub in sub_items:
-                    if isinstance(sub, dict):
-                        _PENDING_QUEUE.append({
-                            "type": "natural",
-                            "query": str(sub.get("cmd", "")),
-                            "step_id": sub.get("step_id", -1),
-                            "batch_id": batch_id,
-                        })
-                    else:
-                        _PENDING_QUEUE.append({
-                            "type": "natural",
-                            "query": str(sub),
-                            "step_id": -1,
-                            "batch_id": batch_id,
-                        })
-                _PENDING_QUEUE.append({
-                    "type": "_batch_end",
-                    "batch_id": batch_id,
-                    "total": len(sub_items),
-                })
+    q_clean = re.sub(r"\b(a|an|the|please|me|blender|this|these|those)\b", " ", q)
+    q_clean = re.sub(r"\s+", " ", q_clean).strip()
+
+    # Zoom with custom step ("zoom in 5", "zoom out 6")
+    m_zm = re.match(r"^zoom\s+(in|out)(?:\s+(\d+))?$", q_clean)
+    if m_zm:
+        steps = int(m_zm.group(2)) if m_zm.group(2) else 4
+        delta = steps if m_zm.group(1) == "in" else -steps
+        ok, _ = _invoke_operator("view3d.zoom", {"delta": delta})
+        if ok:
+            return True, f"Zoom {m_zm.group(1).title()} {steps}"
+
+    # 1. Layer 4: Workspaces, Properties Tabs, Go Back, Collections, Scene Objects, Reset All
+    ok, lbl = _exec_navigation_or_scene(ctx, area, q_clean)
+    if ok:
+        return True, lbl
+
+    # 2. Layer 3: Live RNA Modifiers & Parameter Control
+    ok, lbl = _exec_modifier_command(ctx, q_clean)
+    if ok:
+        return True, lbl
+
+    # 3. Layer 5a: Relative Modeling & Bounding-Box Alignment
+    ok, lbl = _exec_relative_and_alignment(ctx, q_clean)
+    if ok:
+        return True, lbl
+
+    # 4. Layer 5b: Plain-English Shape Intents & Quick Materials
+    ok, lbl = _exec_plain_english_shape_and_color(ctx, q_clean)
+    if ok:
+        return True, lbl
+
+    # 5. Layer 5c: Camera-Aware bmesh Smart Selections (holes, diagonal, bottom/top/last N)
+    ok, lbl = _exec_bmesh_smart_select(ctx, area, q_clean)
+    if ok:
+        return True, lbl
+
+    # Normalize create/make -> add for primitive/operator aliases
+    q_alias = q_clean
+    if q_alias.startswith("create ") or q_alias.startswith("make ") or q_alias.startswith("build "):
+        q_alias = "add " + q_alias.split(" ", 1)[1]
+
+    # Quick mode & shading checks
+    if q_alias in ("edit mode", "object mode", "toggle mode"):
+        obj = ctx.active_object
+        if obj and obj.type == "MESH":
+            target = "EDIT" if q_alias == "edit mode" else ("OBJECT" if q_alias == "object mode" else ("OBJECT" if ctx.mode == "EDIT_MESH" else "EDIT"))
+            _push_nav("mode", "EDIT" if ctx.mode == "EDIT_MESH" else "OBJECT")
+            bpy.ops.object.mode_set(mode=target)
+            return True, f"{target.title()} Mode"
+    if q_alias in ("wireframe", "solid", "material", "material preview", "rendered"):
+        if area and area.spaces.active:
+            m = "MATERIAL" if "material" in q_alias else q_alias.upper()
+            area.spaces.active.shading.type = m
+            return True, f"{m.title()} View"
+    if q_alias in ("x ray", "xray", "toggle x ray"):
+        if area and area.spaces.active:
+            sh = area.spaces.active.shading
+            sh.show_xray = not sh.show_xray
+            return True, "X-Ray"
+    if q_alias in ("sidebar", "side bar", "properties panel"):
+        if area and area.spaces.active:
+            area.spaces.active.show_region_ui = not area.spaces.active.show_region_ui
+            return True, "Sidebar"
+    if q_alias in ("toolbar", "tool bar"):
+        if area and area.spaces.active:
+            area.spaces.active.show_region_toolbar = not area.spaces.active.show_region_toolbar
+            return True, "Toolbar"
+    if q_alias in ("vertex", "vertex mode", "vertices"):
+        if _ensure_edit_mode(ctx):
+            ctx.tool_settings.mesh_select_mode = (True, False, False)
+            return True, "Vertex Mode"
+    if q_alias in ("edge", "edge mode", "edges"):
+        if _ensure_edit_mode(ctx):
+            ctx.tool_settings.mesh_select_mode = (False, True, False)
+            return True, "Edge Mode"
+    if q_alias in ("face", "face mode", "faces"):
+        if _ensure_edit_mode(ctx):
+            ctx.tool_settings.mesh_select_mode = (False, False, True)
+            return True, "Face Mode"
+
+    # 6. Exact alias hit
+    if q_alias in _VOICE_ALIASES:
+        idname, props = _VOICE_ALIASES[q_alias]
+        if idname == "object.delete" and ctx.mode == "EDIT_MESH":
+            idname, props = "wm.call_menu", {"name": "VIEW3D_MT_edit_mesh_delete"}
+        elif idname == "wm.call_menu" and props.get("name") == "VIEW3D_MT_add" and ctx.mode == "EDIT_MESH":
+            props = {"name": "VIEW3D_MT_mesh_add"}
+        elif idname == "mesh.spin":
+            _ensure_edit_mode(ctx)
+            if _set_tool("builtin.spin"):
+                return True, "Spin Tool"
+        elif idname == "mesh.subdivide":
+            _ensure_edit_mode(ctx)
+        ok, lbl = _invoke_operator(idname, props)
+        if ok:
+            _track_active_object(ctx)
+            return True, lbl
+
+    # 7. Dynamic search across ALL ~2,000+ real registered Blender operators!
+    index = _build_operator_index()
+    mode_pref_mod = "mesh" if ctx.mode == "EDIT_MESH" else ("sculpt" if ctx.mode == "SCULPT" else "object")
+
+    best_score = 0.0
+    best_entry = None
+    q_words = set(q_alias.split())
+
+    for norm_label, norm_op, idname, label, mod_name in index:
+        score = 0.0
+        if q_alias == norm_label or q_alias == norm_op:
+            score = 1.0
+        elif norm_label.startswith(q_alias + " ") or q_alias in norm_label:
+            score = 0.86
+        elif q_words and q_words.issubset(set(norm_label.split())):
+            score = 0.82
         else:
-            _PENDING_QUEUE.append(item)
+            ratio = difflib.SequenceMatcher(None, q_alias, norm_label).ratio()
+            if ratio >= 0.78:
+                score = ratio * 0.85
+
+        if score <= 0.0:
+            continue
+
+        if mod_name == mode_pref_mod:
+            score += 0.08
+        elif mod_name in ("view3d", "transform", "wm", "ed"):
+            score += 0.03
+
+        if score > best_score:
+            op = _resolve_op(idname)
+            try:
+                if op is not None and op.poll():
+                    best_score = score
+                    best_entry = (idname, label)
+            except Exception:
+                pass
+
+    if best_entry is not None and best_score >= 0.74:
+        idname, label = best_entry
+        ok, invoked_lbl = _invoke_operator(idname, {})
+        if ok:
+            _track_active_object(ctx)
+            return True, invoked_lbl or label
+
+    return False, ""
 
 
-def _dispatch_single_item(item):
-    itype = item.get("type", "")
+def _dispatch_command(cmd):
+    ov = _get_target_override()
+    if not ov:
+        return False
+    area = ov["area"]
+    kind = str(cmd.get("type", "")).lower()
 
-    if itype == "_batch_start":
+    if kind == "_batch_start":
         _BATCH_STATE["active"] = True
-        _BATCH_STATE["batch_id"] = item.get("batch_id", "")
-        _BATCH_STATE["total"] = int(item.get("total", 0))
+        _BATCH_STATE["batch_id"] = str(cmd.get("batch_id", ""))
+        _BATCH_STATE["total"] = int(cmd.get("total", 0))
         _BATCH_STATE["done"] = 0
         _BATCH_STATE["errors"] = 0
         _BATCH_STATE["t0"] = time.monotonic()
-        _write_status("Batch started: 0/" + str(_BATCH_STATE["total"]))
+        _write_status(f"OK|Batch 0/{_BATCH_STATE['total']}...")
         return False
 
-    if itype == "_batch_end":
+    if kind == "_batch_end":
         elapsed = max(0.01, time.monotonic() - _BATCH_STATE["t0"])
         done = _BATCH_STATE["done"]
         total = _BATCH_STATE["total"]
         errs = _BATCH_STATE["errors"]
         _BATCH_STATE["active"] = False
-        _prune_orphans()
-        _save_recipes_disk()
-        if bpy is not None:
+        _v18_prune_orphans()
+        with bpy.context.temp_override(**ov):
             try:
                 bpy.context.view_layer.update()
             except Exception:
                 pass
             try:
-                bpy.ops.ed.undo_push(message="BF Batch (" + str(done) + " steps)")
+                bpy.ops.ed.undo_push(message=f"BF Batch ({done} steps)")
             except Exception:
                 pass
-        _write_status(
-            "Batch done: " + str(done) + "/" + str(total)
-            + (" (" + str(errs) + " err)" if errs else "")
-            + " in " + "{:.2f}s".format(elapsed)
-        )
+        err_s = f" ({errs} err)" if errs else ""
+        _write_status(f"OK|Batch {done}/{total}{err_s} in {elapsed:.1f}s")
+        try:
+            area.tag_redraw()
+        except Exception:
+            pass
         return True
 
-    if itype == "highlight_obj":
-        _highlight_object(item.get("obj_name", ""))
-        return True
+    ok = False
+    label = ""
+    heavy = False
+    obj_name = ""
 
-    if itype == "clear_highlight":
-        _clear_highlight()
-        _write_status("Highlight cleared")
-        return False
+    with bpy.context.temp_override(**ov):
+        ctx = bpy.context
+        _track_active_object(ctx)
+        if kind == "highlight_obj":
+            ok, label = _v18_highlight_object(ctx, cmd.get("obj_name", ""))
+            heavy = True
+        elif kind == "clear_highlight":
+            _v18_clear_highlight()
+            ok, label = True, "Highlight cleared"
+        elif kind == "rebuild_obj":
+            ok, label = _v18_rebuild_single_object(
+                ctx, area, cmd.get("obj_name", ""), cmd.get("recipe", []), cmd.get("edited_step_id", -1)
+            )
+            heavy = True
+        elif kind == "transform":
+            ok, label = _exec_transform(ctx, cmd)
+        elif kind == "shortcut":
+            ok, label = _exec_real_keymap(
+                ctx, area, cmd.get("key", ""),
+                bool(cmd.get("ctrl", False)), bool(cmd.get("shift", False)), bool(cmd.get("alt", False)),
+            )
+        elif kind == "numpad":
+            code = str(cmd.get("code", "")).upper()
+            ok, label = _exec_real_keymap(
+                ctx, area, f"NUM{code}",
+                bool(cmd.get("ctrl", False)), bool(cmd.get("shift", False)), bool(cmd.get("alt", False)),
+            )
+        elif kind == "natural":
+            q_str = str(cmd.get("query", ""))
+            heavy = _v18_is_heavy_cmd(q_str.lower())
+            ok, label = _exec_natural_operator(ctx, area, q_str)
+            if ok and ctx.active_object is not None:
+                _v18_record_recipe(ctx.active_object, q_str, cmd.get("step_id", -1))
+        elif kind == "undo":
+            ok, label = _invoke_operator("ed.undo", {})
+        elif kind == "redo":
+            ok, label = _invoke_operator("ed.redo", {})
+        _track_active_object(ctx)
+        if ctx.active_object is not None:
+            obj_name = ctx.active_object.name
 
-    if itype == "rebuild_obj":
-        _rebuild_single_object(
-            item.get("obj_name", ""),
-            item.get("recipe", []),
-            item.get("edited_step_id", -1),
-        )
-        return True
+    step_id = cmd.get("step_id", -1)
+    if step_id and int(step_id) > 0:
+        _v18_emit_step_ack(step_id, cmd.get("batch_id", ""), obj_name, cmd.get("query", ""), ok, label)
 
-    if itype == "transform":
-        op = str(item.get("op", "G")).upper()
-        axis = str(item.get("axis", "")).upper()
-        val = float(item.get("value", 1.0))
-        cmd_map = {"G": "move", "R": "rotate", "S": "scale"}
-        q = cmd_map.get(op, "move") + (" " + axis if axis else "") + " " + str(val)
-        ok, msg, obj = _execute_natural_core(q, record_recipe=True, step_id=item.get("step_id", -1))
-        if not _BATCH_STATE["active"] and bpy is not None:
-            try:
-                bpy.ops.ed.undo_push(message="BF " + q)
-            except Exception:
-                pass
-        _write_status(msg)
-        return False
-
-    if itype in ("natural", "cmd"):
-        query = str(item.get("query", item.get("cmd", "")))
-        step_id = item.get("step_id", -1)
-        batch_id = item.get("batch_id", "")
-        heavy = _is_heavy_command(query.lower())
-        ok, msg, obj = _execute_natural_core(query, record_recipe=True, step_id=step_id)
-        obj_name = obj.name if obj is not None else ""
-        r_len = len(_RECIPES_CACHE.get(obj_name, [])) if obj_name else 0
-        _emit_step_ack(step_id, batch_id, obj_name, query, ok, msg, r_len)
-        if _BATCH_STATE["active"]:
-            _BATCH_STATE["done"] += 1
-            if not ok:
-                _BATCH_STATE["errors"] += 1
-            if _BATCH_STATE["done"] % 60 == 0:
-                _prune_orphans()
-            if _BATCH_STATE["done"] % 10 == 0:
-                _write_status(
-                    "Batch " + str(_BATCH_STATE["done"]) + "/" + str(_BATCH_STATE["total"]) + ": " + obj_name
-                )
-        else:
-            if bpy is not None:
-                try:
-                    bpy.context.view_layer.update()
-                    bpy.ops.ed.undo_push(message="BF: " + query[:40])
-                except Exception:
-                    pass
-            _save_recipes_disk()
-            _write_status(msg)
-        return heavy
-
-    if itype == "shortcut":
-        key = str(item.get("key", "")).upper()
-        ctrl = bool(item.get("ctrl", False))
-        shift = bool(item.get("shift", False))
-        if ctrl and key == "Z":
-            _execute_natural_core("redo" if shift else "undo", record_recipe=False)
-        elif shift and key == "D":
-            _execute_natural_core("duplicate", record_recipe=True)
-        elif key == "X":
-            _execute_natural_core("delete", record_recipe=False)
-        elif key == "A":
-            _execute_natural_core("deselect all" if shift else "select all", record_recipe=False)
-        return False
-
-    if itype == "numpad":
-        code = str(item.get("code", "")).strip()
-        if bpy is not None:
-            view_map = {"1": "FRONT", "3": "RIGHT", "7": "TOP"}
-            if code in view_map:
-                try:
-                    for area in bpy.context.screen.areas:
-                        if area.type == "VIEW_3D":
-                            with bpy.context.temp_override(area=area):
-                                bpy.ops.view3d.view_axis(type=view_map[code])
-                            break
-                except Exception:
-                    pass
-        return False
-
-    if itype == "simple":
-        st = str(item.get("action", item.get("simple", ""))).lower()
-        if st == "undo":
-            _execute_natural_core("undo", record_recipe=False)
-        elif st == "redo":
-            _execute_natural_core("redo", record_recipe=False)
-        elif st == "clear_scene":
-            _execute_natural_core("clear scene", record_recipe=False)
-        return True
-
-    return False
+    if _BATCH_STATE["active"]:
+        _BATCH_STATE["done"] += 1
+        if not ok:
+            _BATCH_STATE["errors"] += 1
+        if _BATCH_STATE["done"] % 60 == 0:
+            _v18_prune_orphans()
+        if _BATCH_STATE["done"] % 12 == 0:
+            _write_status(f"OK|Batch {_BATCH_STATE['done']}/{_BATCH_STATE['total']}: {obj_name}")
+    else:
+        if ok and label:
+            _write_status(f"OK|{label}")
+        elif not ok:
+            err_msg = label if label else str(cmd.get("query") or cmd.get("key") or "Not matched")
+            _write_status(f"ERR|{err_msg}")
+        try:
+            area.tag_redraw()
+        except Exception:
+            pass
+    return heavy
 
 
-def _bf_timer_tick():
+def _update_editor_mode_hint():
+    global _LAST_EDITOR_HINT
     try:
-        _ingest_queue_file()
-        if not _PENDING_QUEUE:
-            return TICK_INTERVAL_SEC
-
-        t0 = time.monotonic()
-        executed = 0
-        while _PENDING_QUEUE and executed < MAX_STEPS_PER_TICK:
-            item = _PENDING_QUEUE.popleft()
-            try:
-                is_heavy = _dispatch_single_item(item)
-            except Exception as exc:
-                is_heavy = True
-                _write_status("Bridge error: " + str(exc)[:120])
-            executed += 1
-            if is_heavy or (time.monotonic() - t0) >= MAX_TICK_BUDGET_SEC:
+        wm = getattr(bpy.context, "window_manager", None)
+        if not wm:
+            return
+        hint = "VIEW_3D"
+        for win in wm.windows:
+            scr = getattr(win, "screen", None)
+            if not scr:
+                continue
+            areas = list(getattr(scr, "areas", ()))
+            if len(areas) == 1 and areas[0].type in ("PREFERENCES", "FILE_BROWSER"):
+                hint = "TEXT_UI"
                 break
+            for a in areas:
+                if a.type == "PREFERENCES" and a.width > 0 and a.height > 0:
+                    has_v3d = any(x.type == "VIEW_3D" and x.width > 100 for x in areas)
+                    if not has_v3d:
+                        hint = "TEXT_UI"
+                        break
+        if hint != _LAST_EDITOR_HINT:
+            _LAST_EDITOR_HINT = hint
+            with open(_tmp_file("bf_editor_mode.txt"), "w", encoding="utf-8") as f:
+                f.write(hint)
     except Exception:
         pass
-    return TICK_INTERVAL_SEC
+
+
+def _poll_bf_queue():
+    _update_editor_mode_hint()
+    qpath = _tmp_file("bf_cmd_queue.jsonl")
+    if os.path.exists(qpath):
+        work_path = qpath + ".work"
+        try:
+            os.replace(qpath, work_path)
+        except OSError:
+            return _POLL_INTERVAL
+
+        try:
+            with open(work_path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+        except Exception:
+            lines = []
+        finally:
+            try:
+                os.remove(work_path)
+            except OSError:
+                pass
+
+        for raw in lines:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                cmd = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(cmd, dict):
+                continue
+            if str(cmd.get("type", "")).lower() == "batch":
+                bid = str(cmd.get("batch_id", "batch"))
+                items = cmd.get("items", [])
+                if items:
+                    _PENDING_QUEUE.append({"type": "_batch_start", "batch_id": bid, "total": len(items)})
+                    for sub in items:
+                        if isinstance(sub, dict):
+                            _PENDING_QUEUE.append({
+                                "type": "natural",
+                                "query": str(sub.get("cmd", "")),
+                                "step_id": sub.get("step_id", -1),
+                                "batch_id": bid,
+                            })
+                        else:
+                            _PENDING_QUEUE.append({
+                                "type": "natural",
+                                "query": str(sub),
+                                "step_id": -1,
+                                "batch_id": bid,
+                            })
+                    _PENDING_QUEUE.append({"type": "_batch_end", "batch_id": bid, "total": len(items)})
+            else:
+                _PENDING_QUEUE.append(cmd)
+
+    if _PENDING_QUEUE:
+        t0 = time.monotonic()
+        executed = 0
+        while _PENDING_QUEUE and executed < _MAX_STEPS_PER_TICK:
+            item = _PENDING_QUEUE.popleft()
+            try:
+                is_heavy = bool(_dispatch_command(item))
+            except Exception as exc:
+                is_heavy = True
+                print(f"[BFBridge V18] Command error ({item}): {exc}")
+            executed += 1
+            if is_heavy or (time.monotonic() - t0) >= _MAX_TICK_BUDGET_SEC:
+                break
+
+    return _POLL_INTERVAL
 
 
 def register():
-    global _TIMER_REGISTERED
-    if bpy is None or _TIMER_REGISTERED:
+    global _REGISTERED
+    if _REGISTERED:
         return
+    _REGISTERED = True
     try:
-        bpy.app.timers.register(_bf_timer_tick, first_interval=0.2, persistent=True)
-        _TIMER_REGISTERED = True
-        _write_status("BF Native Bridge V18 Ready")
+        with open(_tmp_file("bf_bridge_ready"), "w", encoding="utf-8") as f:
+            f.write("1")
     except Exception:
         pass
+    try:
+        if not bpy.app.timers.is_registered(_poll_bf_queue):
+            bpy.app.timers.register(_poll_bf_queue, first_interval=0.25, persistent=True)
+        print("[BFBridge V16] 5-Layer RNA + bmesh Universal Voice Engine READY.")
+    except Exception as exc:
+        print(f"[BFBridge V16] Timer register error: {exc}")
 
 
 def unregister():
-    global _TIMER_REGISTERED
-    _TIMER_REGISTERED = False
-
-
-if __name__ == "__main__" or bpy is not None:
-    register()
+    global _REGISTERED
+    _REGISTERED = False
+    try:
+        if bpy.app.timers.is_registered(_poll_bf_queue):
+            bpy.app.timers.unregister(_poll_bf_queue)
+    except Exception:
+        pass
