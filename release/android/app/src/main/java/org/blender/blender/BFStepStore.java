@@ -8,6 +8,7 @@ import android.database.sqlite.SQLiteOpenHelper;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * BFStepStore — V18 SQLite Step History, Object Recipe Registry & Saved Scripts DB.
@@ -111,7 +112,7 @@ public class BFStepStore extends SQLiteOpenHelper {
             "Boolean Cutter + Pipe Studio",
             "Clear scene\n"
             + "Add cube size 2.2\n"
-            + "Bevel 0.08\n"
+            + "Add bevel 0.08 segments 3\n"
             + "Cut with cylinder radius 0.65\n"
             + "Material wood\n"
             + "Add curved pipe radius 0.18 bend 1.4 angle 90 at 2.2 0 0\n"
@@ -323,10 +324,10 @@ public class BFStepStore extends SQLiteOpenHelper {
         // Start from the latest creation command so rebuilt object never double-moves/scales
         int startIdx = 0;
         for (int i = allForObj.size() - 1; i >= 0; i--) {
-            String low = allForObj.get(i).toLowerCase(java.util.Locale.US);
+            String low = allForObj.get(i).toLowerCase(Locale.US);
             if (low.startsWith("add ") || low.startsWith("create ") || low.startsWith("spawn ")
-                    || low.startsWith("make ") || low.startsWith("arch") || low.startsWith("stairs")
-                    || low.startsWith("curved pipe")) {
+                    || low.startsWith("make ") || low.startsWith("build ") || low.startsWith("arch")
+                    || low.startsWith("stairs") || low.startsWith("curved pipe")) {
                 startIdx = i;
                 break;
             }
