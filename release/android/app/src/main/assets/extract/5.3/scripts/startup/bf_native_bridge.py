@@ -47,6 +47,8 @@ _HIGHLIGHT_STATE = {
     "orig_color": None,
     "orig_mats": None,
     "orig_active_idx": 0,
+    "orig_show_wire": False,
+    "orig_color_type": None,
 }
 _RECIPES_CACHE = {}
 
@@ -1805,122 +1807,139 @@ def _v18_assign_mat(obj, mat):
 def _v18_apply_procedural_pbr(obj, mat_kind):
     mat, nt, bsdf = _v18_fresh_pbr("BF_PBR_" + mat_kind.capitalize())
     tc = nt.nodes.new("ShaderNodeTexCoord")
-    tc.location = (-720, 0)
+    tc.location = (-760, 0)
     mp = nt.nodes.new("ShaderNodeMapping")
-    mp.location = (-520, 0)
+    mp.location = (-560, 0)
     nt.links.new(tc.outputs["Object"], mp.inputs["Vector"])
 
+    # Normalize UV/Object mapping scale by object's real scale so tall pillars & wide floors NEVER stretch!
+    try:
+        sx = max(0.25, abs(float(obj.scale.x)))
+        sy = max(0.25, abs(float(obj.scale.y)))
+        sz = max(0.25, abs(float(obj.scale.z)))
+    except Exception:
+        sx, sy, sz = 1.0, 1.0, 1.0
+    mp.inputs["Scale"].default_value = (sx, sy, sz)
+
     if mat_kind == "stone":
+        vor = nt.nodes.new("ShaderNodeTexVoronoi")
+        vor.location = (-360, 180)
+        vor.inputs["Scale"].default_value = 6.5
+        nt.links.new(mp.outputs["Vector"], vor.inputs["Vector"])
         noise = nt.nodes.new("ShaderNodeTexNoise")
-        noise.inputs["Scale"].default_value = 11.0
-        noise.inputs["Detail"].default_value = 10.0
-        noise.inputs["Roughness"].default_value = 0.65
+        noise.location = (-360, -40)
+        noise.inputs["Scale"].default_value = 14.0
+        noise.inputs["Detail"].default_value = 12.0
+        noise.inputs["Roughness"].default_value = 0.68
         nt.links.new(mp.outputs["Vector"], noise.inputs["Vector"])
         ramp = nt.nodes.new("ShaderNodeValToRGB")
-        ramp.color_ramp.elements[0].position = 0.25
-        ramp.color_ramp.elements[0].color = (0.14, 0.14, 0.15, 1.0)
-        ramp.color_ramp.elements[1].position = 0.78
-        ramp.color_ramp.elements[1].color = (0.48, 0.47, 0.45, 1.0)
+        ramp.location = (-100, 140)
+        ramp.color_ramp.elements[0].position = 0.22
+        ramp.color_ramp.elements[0].color = (0.13, 0.13, 0.14, 1.0)
+        ramp.color_ramp.elements[1].position = 0.80
+        ramp.color_ramp.elements[1].color = (0.50, 0.48, 0.44, 1.0)
         nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
         nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
         bump = nt.nodes.new("ShaderNodeBump")
-        bump.inputs["Strength"].default_value = 0.45
-        bump.inputs["Distance"].default_value = 0.04
+        bump.location = (-40, -140)
+        bump.inputs["Strength"].default_value = 0.55
+        bump.inputs["Distance"].default_value = 0.045
         nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
         nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-        _v18_set_socket(bsdf, ("Roughness",), 0.86)
+        _v18_set_socket(bsdf, ("Roughness",), 0.85)
     elif mat_kind == "wood":
-        mp.inputs["Scale"].default_value = (1.5, 1.5, 6.0)
+        mp.inputs["Scale"].default_value = (sx * 1.4, sy * 1.4, sz * 5.2)
         wave = nt.nodes.new("ShaderNodeTexWave")
         wave.wave_type = "RINGS"
         wave.rings_direction = "Z"
-        wave.inputs["Scale"].default_value = 4.5
-        wave.inputs["Distortion"].default_value = 6.5
-        wave.inputs["Detail"].default_value = 6.0
-        nt.links.new(mp.outputs["Vector"], wave.inputs["Vector"])
-        ramp = nt.nodes.new("ShaderNodeValToRGB")
-        ramp.color_ramp.elements[0].position = 0.2
-        ramp.color_ramp.elements[0].color = (0.12, 0.055, 0.022, 1.0)
-        ramp.color_ramp.elements[1].position = 0.8
-        ramp.color_ramp.elements[1].color = (0.42, 0.22, 0.09, 1.0)
-        nt.links.new(wave.outputs["Fac"], ramp.inputs["Fac"])
-        nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
-        bump = nt.nodes.new("ShaderNodeBump")
-        bump.inputs["Strength"].default_value = 0.24
-        bump.inputs["Distance"].default_value = 0.02
-        nt.links.new(wave.outputs["Fac"], bump.inputs["Height"])
-        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-        _v18_set_socket(bsdf, ("Roughness",), 0.56)
-    elif mat_kind == "water":
-        noise = nt.nodes.new("ShaderNodeTexNoise")
-        noise.inputs["Scale"].default_value = 18.0
-        noise.inputs["Detail"].default_value = 8.0
-        noise.inputs["Roughness"].default_value = 0.55
-        nt.links.new(mp.outputs["Vector"], noise.inputs["Vector"])
-        bump = nt.nodes.new("ShaderNodeBump")
-        bump.inputs["Strength"].default_value = 0.16
-        bump.inputs["Distance"].default_value = 0.02
-        nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
-        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-        _v18_set_socket(bsdf, ("Base Color",), (0.05, 0.34, 0.44, 1.0))
-        _v18_set_socket(bsdf, ("Roughness",), 0.03)
-        _v18_set_socket(bsdf, ("IOR",), 1.333)
-        _v18_set_socket(bsdf, ("Transmission Weight", "Transmission"), 0.92)
-    elif mat_kind == "brick":
-        brick = nt.nodes.new("ShaderNodeTexBrick")
-        brick.inputs["Scale"].default_value = 5.5
-        brick.inputs["Mortar Size"].default_value = 0.024
-        brick.inputs["Color1"].default_value = (0.48, 0.14, 0.08, 1.0)
-        brick.inputs["Color2"].default_value = (0.34, 0.10, 0.06, 1.0)
-        brick.inputs["Mortar"].default_value = (0.62, 0.60, 0.56, 1.0)
-        nt.links.new(mp.outputs["Vector"], brick.inputs["Vector"])
-        nt.links.new(brick.outputs["Color"], bsdf.inputs["Base Color"])
-        bump = nt.nodes.new("ShaderNodeBump")
-        bump.inputs["Strength"].default_value = 0.38
-        bump.inputs["Distance"].default_value = 0.03
-        nt.links.new(brick.outputs["Fac"], bump.inputs["Height"])
-        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-        _v18_set_socket(bsdf, ("Roughness",), 0.82)
-    elif mat_kind == "marble":
-        wave = nt.nodes.new("ShaderNodeTexWave")
-        wave.wave_type = "BANDS"
-        wave.inputs["Scale"].default_value = 3.2
-        wave.inputs["Distortion"].default_value = 9.0
+        wave.inputs["Scale"].default_value = 3.6
+        wave.inputs["Distortion"].default_value = 7.2
         wave.inputs["Detail"].default_value = 8.0
         nt.links.new(mp.outputs["Vector"], wave.inputs["Vector"])
         ramp = nt.nodes.new("ShaderNodeValToRGB")
-        ramp.color_ramp.elements[0].position = 0.15
-        ramp.color_ramp.elements[0].color = (0.16, 0.17, 0.19, 1.0)
-        ramp.color_ramp.elements[1].position = 0.42
-        ramp.color_ramp.elements[1].color = (0.93, 0.92, 0.89, 1.0)
+        ramp.color_ramp.elements[0].position = 0.18
+        ramp.color_ramp.elements[0].color = (0.11, 0.048, 0.018, 1.0)
+        ramp.color_ramp.elements[1].position = 0.82
+        ramp.color_ramp.elements[1].color = (0.44, 0.23, 0.09, 1.0)
         nt.links.new(wave.outputs["Fac"], ramp.inputs["Fac"])
         nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
-        _v18_set_socket(bsdf, ("Roughness",), 0.12)
-        _v18_set_socket(bsdf, ("Coat Weight", "Clearcoat"), 0.25)
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.inputs["Strength"].default_value = 0.28
+        bump.inputs["Distance"].default_value = 0.02
+        nt.links.new(wave.outputs["Fac"], bump.inputs["Height"])
+        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        _v18_set_socket(bsdf, ("Roughness",), 0.50)
+    elif mat_kind == "water":
+        noise = nt.nodes.new("ShaderNodeTexNoise")
+        noise.inputs["Scale"].default_value = 14.0
+        noise.inputs["Detail"].default_value = 10.0
+        noise.inputs["Roughness"].default_value = 0.52
+        nt.links.new(mp.outputs["Vector"], noise.inputs["Vector"])
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.inputs["Strength"].default_value = 0.22
+        bump.inputs["Distance"].default_value = 0.022
+        nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
+        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        _v18_set_socket(bsdf, ("Base Color",), (0.04, 0.36, 0.48, 1.0))
+        _v18_set_socket(bsdf, ("Roughness",), 0.02)
+        _v18_set_socket(bsdf, ("IOR",), 1.333)
+        _v18_set_socket(bsdf, ("Transmission Weight", "Transmission"), 0.94)
+    elif mat_kind == "brick":
+        brick = nt.nodes.new("ShaderNodeTexBrick")
+        brick.inputs["Scale"].default_value = 3.8
+        brick.inputs["Mortar Size"].default_value = 0.022
+        if "Mortar Smooth" in brick.inputs:
+            brick.inputs["Mortar Smooth"].default_value = 0.15
+        brick.inputs["Color1"].default_value = (0.50, 0.15, 0.08, 1.0)
+        brick.inputs["Color2"].default_value = (0.33, 0.10, 0.06, 1.0)
+        brick.inputs["Mortar"].default_value = (0.64, 0.62, 0.58, 1.0)
+        nt.links.new(mp.outputs["Vector"], brick.inputs["Vector"])
+        nt.links.new(brick.outputs["Color"], bsdf.inputs["Base Color"])
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.inputs["Strength"].default_value = 0.44
+        bump.inputs["Distance"].default_value = 0.03
+        nt.links.new(brick.outputs["Fac"], bump.inputs["Height"])
+        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        _v18_set_socket(bsdf, ("Roughness",), 0.80)
+    elif mat_kind == "marble":
+        wave = nt.nodes.new("ShaderNodeTexWave")
+        wave.wave_type = "BANDS"
+        wave.inputs["Scale"].default_value = 1.8
+        wave.inputs["Distortion"].default_value = 10.5
+        wave.inputs["Detail"].default_value = 9.0
+        nt.links.new(mp.outputs["Vector"], wave.inputs["Vector"])
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].position = 0.12
+        ramp.color_ramp.elements[0].color = (0.20, 0.21, 0.23, 1.0)
+        ramp.color_ramp.elements[1].position = 0.36
+        ramp.color_ramp.elements[1].color = (0.94, 0.93, 0.90, 1.0)
+        nt.links.new(wave.outputs["Fac"], ramp.inputs["Fac"])
+        nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+        _v18_set_socket(bsdf, ("Roughness",), 0.10)
+        _v18_set_socket(bsdf, ("Coat Weight", "Clearcoat"), 0.35)
     elif mat_kind == "grass":
         noise = nt.nodes.new("ShaderNodeTexNoise")
-        noise.inputs["Scale"].default_value = 24.0
-        noise.inputs["Detail"].default_value = 12.0
-        noise.inputs["Roughness"].default_value = 0.72
+        noise.inputs["Scale"].default_value = 18.0
+        noise.inputs["Detail"].default_value = 14.0
+        noise.inputs["Roughness"].default_value = 0.78
         nt.links.new(mp.outputs["Vector"], noise.inputs["Vector"])
         ramp = nt.nodes.new("ShaderNodeValToRGB")
-        ramp.color_ramp.elements[0].position = 0.28
-        ramp.color_ramp.elements[0].color = (0.04, 0.17, 0.03, 1.0)
-        ramp.color_ramp.elements[1].position = 0.76
-        ramp.color_ramp.elements[1].color = (0.19, 0.42, 0.06, 1.0)
+        ramp.color_ramp.elements[0].position = 0.25
+        ramp.color_ramp.elements[0].color = (0.035, 0.14, 0.025, 1.0)
+        ramp.color_ramp.elements[1].position = 0.78
+        ramp.color_ramp.elements[1].color = (0.20, 0.44, 0.055, 1.0)
         nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
         nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
         bump = nt.nodes.new("ShaderNodeBump")
-        bump.inputs["Strength"].default_value = 0.34
-        bump.inputs["Distance"].default_value = 0.025
+        bump.inputs["Strength"].default_value = 0.46
+        bump.inputs["Distance"].default_value = 0.03
         nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
         nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-        _v18_set_socket(bsdf, ("Roughness",), 0.88)
+        _v18_set_socket(bsdf, ("Roughness",), 0.86)
 
     _v18_assign_mat(obj, mat)
     _push_undo("PBR " + mat_kind.capitalize())
     return True, "PBR: " + mat_kind.capitalize()
-
 
 def _v18_apply_glow(obj, color_name, strength=8.0):
     rgba = _V18_GLOW_COLORS.get(color_name, _V18_GLOW_COLORS["cyan"])
@@ -2030,31 +2049,58 @@ def _v18_apply_boolean_clean(ctx, target, cutter, operation="DIFFERENCE"):
         return False, "Need target & cutter"
     if target.type != "MESH" or cutter.type != "MESH":
         return False, "Boolean needs MESH"
-    mod = target.modifiers.new(name="BF_Boolean", type="BOOLEAN")
-    mod.operation = operation
-    mod.object = cutter
-    try:
-        mod.solver = "EXACT"
-    except Exception:
-        pass
+
+    orig_verts = len(getattr(target.data, "vertices", []))
     applied = False
-    _v18_set_active(ctx, target, exclusive=True)
-    try:
-        deps = ctx.evaluated_depsgraph_get()
-        eval_obj = target.evaluated_get(deps)
-        new_mesh = bpy.data.meshes.new_from_object(eval_obj, preserve_all_data_layers=True, depsgraph=deps)
-        old_mesh = target.data
-        target.modifiers.remove(mod)
-        target.data = new_mesh
-        if old_mesh and old_mesh.users == 0:
-            bpy.data.meshes.remove(old_mesh)
-        applied = True
-    except Exception:
+    for solver_mode in ("EXACT", "FAST"):
+        mod = target.modifiers.new(name="BF_Boolean", type="BOOLEAN")
+        mod.operation = operation
+        mod.object = cutter
         try:
-            bpy.ops.object.modifier_apply(modifier=mod.name)
-            applied = True
+            mod.solver = solver_mode
         except Exception:
-            applied = False
+            pass
+        _v18_set_active(ctx, target, exclusive=True)
+        try:
+            deps = ctx.evaluated_depsgraph_get()
+            eval_obj = target.evaluated_get(deps)
+            new_mesh = bpy.data.meshes.new_from_object(eval_obj, preserve_all_data_layers=True, depsgraph=deps)
+            new_verts = len(getattr(new_mesh, "vertices", []))
+            if solver_mode == "EXACT" and orig_verts > 0 and new_verts == orig_verts:
+                # Retry with FAST solver if EXACT produced zero geometric change
+                target.modifiers.remove(mod)
+                if new_mesh and new_mesh.users == 0:
+                    bpy.data.meshes.remove(new_mesh)
+                continue
+            old_mesh = target.data
+            target.modifiers.remove(mod)
+            target.data = new_mesh
+            if old_mesh and old_mesh.users == 0:
+                bpy.data.meshes.remove(old_mesh)
+            applied = True
+            break
+        except Exception:
+            try:
+                bpy.ops.object.modifier_apply(modifier=mod.name)
+                applied = True
+                break
+            except Exception:
+                try:
+                    target.modifiers.remove(mod)
+                except Exception:
+                    pass
+
+    if applied and target.type == "MESH":
+        try:
+            bm_fix = bmesh.new()
+            bm_fix.from_mesh(target.data)
+            bmesh.ops.remove_doubles(bm_fix, verts=bm_fix.verts, dist=1e-5)
+            bmesh.ops.recalc_face_normals(bm_fix, faces=bm_fix.faces)
+            bm_fix.to_mesh(target.data)
+            bm_fix.free()
+        except Exception:
+            pass
+
     try:
         cm = cutter.data
         bpy.data.objects.remove(cutter, do_unlink=True)
@@ -2080,6 +2126,7 @@ def _v18_smart_cut(ctx, cmd_low):
     center = (bmin + bmax) * 0.5
     dims = target.dimensions
     min_dim = max(0.2, min(dims.x, dims.y, dims.z))
+    max_dim = max(0.4, max(dims.x, dims.y, dims.z))
     custom_at = _v18_parse_vec3_after(cmd_low, "at")
     cutter_loc = Vector(custom_at) if custom_at else center.copy()
     offset = _v18_parse_vec3_after(cmd_low, "offset")
@@ -2087,23 +2134,27 @@ def _v18_smart_cut(ctx, cmd_low):
         cutter_loc += Vector(offset)
     bm = bmesh.new()
     if shape == "cube":
-        bmesh.ops.create_cube(bm, size=_v18_parse_float(cmd_low, "size", min_dim * 0.62))
+        bmesh.ops.create_cube(bm, size=_v18_parse_float(cmd_low, "size", min_dim * 0.65))
     elif shape == "cylinder":
-        rad = _v18_parse_float(cmd_low, "radius", min_dim * 0.34)
-        depth = _v18_parse_float(cmd_low, "depth", max(dims.z, min_dim) * 1.35)
-        bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=28, radius1=rad, radius2=rad, depth=depth)
+        rad = _v18_parse_float(cmd_low, "radius", min_dim * 0.36)
+        depth = _v18_parse_float(cmd_low, "depth", max_dim * 1.45)
+        bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=32, radius1=rad, radius2=rad, depth=depth)
     else:
-        bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=16, radius=_v18_parse_float(cmd_low, "radius", min_dim * 0.45))
+        bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=16, radius=_v18_parse_float(cmd_low, "radius", min_dim * 0.48))
     cutter = _v18_link_bm(ctx, "__BF_Cutter__", bm, loc=cutter_loc, smooth=False)
+    # Support axis x / axis y for clean horizontal tunnel/doorway/window cuts!
+    if re.search(r"\baxis\s+y\b", cmd_low):
+        cutter.rotation_euler = Euler((math.radians(90.0), 0.0, 0.0), "XYZ")
+    elif re.search(r"\baxis\s+x\b", cmd_low):
+        cutter.rotation_euler = Euler((0.0, math.radians(90.0), 0.0), "XYZ")
     w = _v18_parse_float(cmd_low, "width", -1.0)
     h = _v18_parse_float(cmd_low, "height", -1.0)
     d = _v18_parse_float(cmd_low, "length", -1.0)
-    if w > 0: cutter.dimensions.x = w
-    if d > 0: cutter.dimensions.y = d
-    if h > 0: cutter.dimensions.z = h
+    if w > 0: cutter.dimensions.x = w * 1.04
+    if d > 0: cutter.dimensions.y = d * 1.04
+    if h > 0: cutter.dimensions.z = h * 1.04
     ctx.view_layer.update()
     return _v18_apply_boolean_clean(ctx, target, cutter, operation="DIFFERENCE")
-
 
 def _v18_create_curved_pipe(ctx, cmd_low):
     _v18_ensure_object_mode(ctx)
@@ -2225,8 +2276,16 @@ def _v18_create_stairs(ctx, cmd_low):
     return True, f"Added {obj.name} ({n_steps})"
 
 
-def _v18_clear_highlight():
+def _v18_clear_highlight(area=None):
     obj_name = _HIGHLIGHT_STATE.get("obj_name")
+    orig_ct = _HIGHLIGHT_STATE.get("orig_color_type")
+    if orig_ct and area is not None and getattr(area, "spaces", None) and area.spaces.active:
+        try:
+            area.spaces.active.shading.color_type = orig_ct
+        except Exception:
+            pass
+    _HIGHLIGHT_STATE["orig_color_type"] = None
+
     if not obj_name:
         _HIGHLIGHT_STATE["obj_name"] = None
         return
@@ -2235,6 +2294,10 @@ def _v18_clear_highlight():
         try:
             if _HIGHLIGHT_STATE.get("orig_color") is not None:
                 obj.color = _HIGHLIGHT_STATE["orig_color"]
+        except Exception:
+            pass
+        try:
+            obj.show_wire = bool(_HIGHLIGHT_STATE.get("orig_show_wire", False))
         except Exception:
             pass
         try:
@@ -2249,12 +2312,13 @@ def _v18_clear_highlight():
     _HIGHLIGHT_STATE["obj_name"] = None
     _HIGHLIGHT_STATE["orig_color"] = None
     _HIGHLIGHT_STATE["orig_mats"] = None
+    _HIGHLIGHT_STATE["orig_show_wire"] = False
 
 
-def _v18_highlight_object(ctx, obj_name):
+def _v18_highlight_object(ctx, area, obj_name):
     if not obj_name:
         return False, "No object name"
-    _v18_clear_highlight()
+    _v18_clear_highlight(area)
     _v18_ensure_object_mode(ctx)
     obj = bpy.data.objects.get(obj_name)
     if obj is None:
@@ -2268,9 +2332,23 @@ def _v18_highlight_object(ctx, obj_name):
     _HIGHLIGHT_STATE["obj_name"] = obj.name
     try:
         _HIGHLIGHT_STATE["orig_color"] = tuple(obj.color)
-        obj.color = (0.12, 0.58, 1.0, 1.0)
+        obj.color = (0.06, 0.56, 1.0, 1.0)
     except Exception:
         pass
+    try:
+        _HIGHLIGHT_STATE["orig_show_wire"] = bool(getattr(obj, "show_wire", False))
+        obj.show_wire = True
+    except Exception:
+        pass
+    # Make bright electric blue immediately visible in Solid View too!
+    if area is not None and getattr(area, "spaces", None) and area.spaces.active:
+        try:
+            sh = area.spaces.active.shading
+            if getattr(sh, "type", "") == "SOLID":
+                _HIGHLIGHT_STATE["orig_color_type"] = sh.color_type
+                sh.color_type = "OBJECT"
+        except Exception:
+            pass
     try:
         if hasattr(obj.data, "materials"):
             _HIGHLIGHT_STATE["orig_mats"] = [m.name if m else None for m in obj.data.materials]
@@ -2278,8 +2356,8 @@ def _v18_highlight_object(ctx, obj_name):
             hl = bpy.data.materials.get("__BF_HIGHLIGHT_GLOW__")
             if hl is None:
                 hl, _, bsdf = _v18_fresh_pbr("__BF_HIGHLIGHT_GLOW__")
-                _v18_set_socket(bsdf, ("Base Color",), (0.10, 0.58, 1.0, 1.0))
-                _v18_set_socket(bsdf, ("Emission Color", "Emission"), (0.12, 0.62, 1.0, 1.0))
+                _v18_set_socket(bsdf, ("Base Color",), (0.08, 0.58, 1.0, 1.0))
+                _v18_set_socket(bsdf, ("Emission Color", "Emission"), (0.10, 0.62, 1.0, 1.0))
                 _v18_set_socket(bsdf, ("Emission Strength",), 5.5)
                 _v18_set_socket(bsdf, ("Roughness",), 0.2)
             _v18_assign_mat(obj, hl)
@@ -2288,9 +2366,8 @@ def _v18_highlight_object(ctx, obj_name):
     ctx.view_layer.update()
     return True, "Glowing: " + obj.name
 
-
 def _v18_rebuild_single_object(ctx, area, obj_name, recipe_cmds, edited_step_id=-1):
-    _v18_clear_highlight()
+    _v18_clear_highlight(area)
     _v18_ensure_object_mode(ctx)
     target = bpy.data.objects.get(obj_name)
     if target is None:
@@ -2368,7 +2445,7 @@ def _v18_exec_extensions(ctx, area, raw_norm):
 
     # 1. Clear Scene
     if cmd_low in ("clear scene", "delete all", "reset scene", "new scene"):
-        _v18_clear_highlight()
+        _v18_clear_highlight(area)
         _v18_ensure_object_mode(ctx)
         for o in list(bpy.data.objects):
             if o.type in ("MESH", "CURVE", "EMPTY", "TEXT", "LIGHT"):
@@ -2763,10 +2840,10 @@ def _dispatch_command(cmd):
         ctx = bpy.context
         _track_active_object(ctx)
         if kind == "highlight_obj":
-            ok, label = _v18_highlight_object(ctx, cmd.get("obj_name", ""))
+            ok, label = _v18_highlight_object(ctx, area, cmd.get("obj_name", ""))
             heavy = True
         elif kind == "clear_highlight":
-            _v18_clear_highlight()
+            _v18_clear_highlight(area)
             ok, label = True, "Highlight cleared"
         elif kind == "rebuild_obj":
             ok, label = _v18_rebuild_single_object(
@@ -2808,9 +2885,9 @@ def _dispatch_command(cmd):
         _BATCH_STATE["done"] += 1
         if not ok:
             _BATCH_STATE["errors"] += 1
-        if _BATCH_STATE["done"] % 60 == 0:
+        if _BATCH_STATE["done"] % 50 == 0:
             _v18_prune_orphans()
-        if _BATCH_STATE["done"] % 12 == 0:
+        if _BATCH_STATE["done"] % 20 == 0:
             _write_status(f"OK|Batch {_BATCH_STATE['done']}/{_BATCH_STATE['total']}: {obj_name}")
     else:
         if ok and label:
