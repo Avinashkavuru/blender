@@ -5,1468 +5,1149 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.DisplayMetrics;
-import android.util.Log;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.RelativeLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-import com.google.mlkit.common.MlKitException;
-import com.google.mlkit.common.model.DownloadConditions;
-import com.google.mlkit.common.model.RemoteModelManager;
-import com.google.mlkit.vision.digitalink.DigitalInkRecognition;
-import com.google.mlkit.vision.digitalink.DigitalInkRecognitionModel;
-import com.google.mlkit.vision.digitalink.DigitalInkRecognitionModelIdentifier;
-import com.google.mlkit.vision.digitalink.DigitalInkRecognizer;
-import com.google.mlkit.vision.digitalink.DigitalInkRecognizerOptions;
-import com.google.mlkit.vision.digitalink.Ink;
-import com.google.mlkit.vision.digitalink.RecognitionCandidate;
-import com.google.mlkit.vision.digitalink.RecognitionContext;
-import com.google.mlkit.vision.digitalink.WritingArea;
-
-import org.libsdl.app.SDLActivity;
-
-import org.json.JSONArray;
-
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
- * V13 Universal Real-Blender Keyboard & Voice Overlay:
- *   1. ZERO clipped letters on ALL buttons: setIncludeFontPadding(false) + zero vertical padding
- *      + Android uniform auto-sizing so CTRL/SHIFT/ALT/TAB/ESC & Numpad (7 Top, 8 Up...) are
- *      razor-sharp, centered, and low-vision friendly at EVERY keyboard height!
- *   2. Generation-locked ink recognition: async ML Kit never erases live strokes mid-draw!
- *   3. Clean Search/Text typing (Preferences, File Browser, Outliner, F3, Rename):
- *      - Pure UTF-8 nativeCommitText (no duplicate characters!).
- *      - Tapping chip #0 never re-types the already committed word; tapping alt chips replaces cleanly!
- *      - 1550ms TXT pause + 1250ms CMD pause so long words & multi-letter transforms finish cleanly!
- *   4. Universal Real Blender Keymaps + ~2,000+ Operator Engine shared by BOTH Keyboard & Voice!
+ * BFTouchOverlay — V18 Studio HUD Overlay for Blender 5.3.0 Android.
+ * Features:
+ *   - Compact Floating HUD Pill (KEYS | CLIP | STEPS | SCRIPTS | MIC | Status Dot)
+ *   - Fast Batch Queue RUN ALL from CLIP & SCRIPTS (1-shot native write, zero ANR)
+ *   - STEPS panel next to CLIP with live search, step #, object badge, command text,
+ *     EDIT button (auto-selects & glows exact object in Blender), and Blue Chip REBUILD
+ *   - SQLite Saved Scripts tab (load / run / save / delete)
+ *   - Full V17 compatibility with SDLActivity.BFTextInputHook & BFVoiceController.Listener
  */
-public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActivity.BFTextInputHook {
-    private static final String TAG = "BFTouchOverlay";
-    private static final String PREFS_NAME = "bf_touch_overlay_prefs_v13";
-    private static final String KEY_PAD_HEIGHT_PX = "pad_height_px";
-    private static final String KEY_KEYS_X = "keys_btn_x";
-    private static final String KEY_KEYS_Y = "keys_btn_y";
-    private static final String KEY_CLIP_HISTORY = "clip_history_json";
-    private static final int MAX_CLIP_HISTORY = 15;
+public class BFTouchOverlay implements SDLActivity.BFTextInputHook, BFVoiceController.Listener {
 
-    private static final long CMD_RECOGNIZE_DELAY_MS = 1250L;
-    private static final long TXT_RECOGNIZE_DELAY_MS = 1550L;
+    private static final int PANEL_NONE = 0;
+    private static final int PANEL_KEYS = 1;
+    private static final int PANEL_CLIP = 2;
+    private static final int PANEL_STEPS = 3;
+    private static final int PANEL_SCRIPTS = 4;
 
-    private final Activity activity;
-    private final Runnable enforceFullscreen;
-    private final Handler handler = new Handler(Looper.getMainLooper());
-    private final SharedPreferences prefs;
-    private final float density;
-    private final int screenW;
-    private final int screenH;
+    private static final int STATUS_READY = 0;
+    private static final int STATUS_LISTENING = 1;
+    private static final int STATUS_BATCH = 2;
+    private static final int STATUS_EDIT = 3;
+    private static final int STATUS_ERROR = 4;
 
-    private TextView floatingKeysBtn;
-    private LinearLayout hudPill;
-    private TextView hudIconView;
-    private TextView hudTextView;
-    private TextView hudStopBtn;
+    private final Activity mActivity;
+    private final ViewGroup mRootLayout;
+    private final Runnable mEnforceFullscreen;
+    private final Handler mHandler;
+    private final BFStepStore mStepStore;
 
-    private LinearLayout padContainer;
-    private TextView modeToggleBtn;
-    private LinearLayout candidateStrip;
-    private TextView statusTextView;
-    private TextView dockToggleBtn;
-    private TextView clipToggleBtn;
-    private TextView padMicBtn;
+    private BFVoiceController mVoiceController;
+    private FrameLayout mOverlayRoot;
+    private LinearLayout mHudBar;
+    private TextView mBtnKeys;
+    private TextView mBtnClip;
+    private TextView mBtnSteps;
+    private TextView mBtnScripts;
+    private TextView mBtnMic;
+    private View mStatusDot;
+    private TextView mStatusLabel;
 
-    private TextView modCtrlBtn;
-    private TextView modShiftBtn;
-    private TextView modAltBtn;
+    private LinearLayout mDrawerContainer;
+    private LinearLayout mKeysPanel;
+    private LinearLayout mClipPanel;
+    private LinearLayout mStepsPanel;
+    private LinearLayout mScriptsPanel;
 
-    private FrameLayout contentHost;
-    private BFInkCanvasView inkCanvas;
-    private LinearLayout numpadPane;
-    private LinearLayout clipboardPane;
-    private TextView clipHeaderLabel;
-    private LinearLayout clipListContainer;
+    private EditText mClipInput;
+    private EditText mScriptTitleInput;
+    private EditText mStepsSearchInput;
+    private LinearLayout mStepsListContainer;
+    private LinearLayout mEditBanner;
+    private TextView mEditHeaderLabel;
+    private EditText mEditCommandInput;
 
-    private TextView numToggleBtn;
-    private TextView spaceBarBtn;
-    private TextView bkspBtn;
-    private TextView enterBtn;
+    private EditText mScriptsSearchInput;
+    private LinearLayout mScriptsListContainer;
 
-    private boolean padVisible = false;
-    private boolean dockedAtTop = false;
-    private boolean autoOpenedForTextInput = false;
-    private boolean showingNumpad = false;
-    private boolean showingClipboard = false;
-    private final List<String> clipHistory = new ArrayList<>();
-    private boolean textInputMode = false;
-    private boolean modCtrl = false;
-    private boolean modShift = false;
-    private boolean modAlt = false;
+    private BFStepStore.StepRecord mEditingStep;
+    private int mActivePanel = PANEL_NONE;
+    private boolean mCtrlHeld = false;
+    private boolean mShiftHeld = false;
+    private boolean mAltHeld = false;
+    private boolean mTextInputMode = false;
+    private boolean mDestroyed = false;
 
-    private String currentWordBuffer = "";
-    private String lastCommittedChunk = "";
-    private int lastCommittedChunkLen = 0;
-    private long lastTransformAppliedMs = 0L;
+    private TextView mModCtrlBtn;
+    private TextView mModShiftBtn;
+    private TextView mModAltBtn;
 
-    private DigitalInkRecognitionModel mlModel;
-    private DigitalInkRecognizer mlRecognizer;
-    private boolean mlReady = false;
-    private Ink pendingInk;
-    private int pendingInkGen = -1;
-    private Runnable recognizeTask;
-
-    private final BFVoiceController voiceController;
-    private final Runnable clearStatusTask = this::clearTransientStatus;
-    private final Runnable pollBridgeFeedbackTask = this::pollBridgeFeedback;
+    private final Runnable mPollRunnable;
 
     public BFTouchOverlay(Activity activity, ViewGroup rootLayout, Runnable enforceFullscreen) {
-        this.activity = activity;
-        this.enforceFullscreen = enforceFullscreen;
-        this.prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        DisplayMetrics dm = activity.getResources().getDisplayMetrics();
-        this.density = dm.density;
-        this.screenW = Math.max(dm.widthPixels, dm.heightPixels);
-        this.screenH = Math.min(dm.widthPixels, dm.heightPixels);
+        this.mActivity = activity;
+        this.mRootLayout = rootLayout;
+        this.mEnforceFullscreen = enforceFullscreen;
+        this.mHandler = new Handler(Looper.getMainLooper());
+        this.mStepStore = BFStepStore.getInstance(activity);
 
         BFBlenderBridge.init(activity);
-        this.voiceController = new BFVoiceController(activity, this);
 
-        buildTopLeftKeysButton(rootLayout);
-        buildFloatingHudPill(rootLayout);
-        loadClipHistory();
-        buildPadPanel(rootLayout);
-        SDLActivity.bfTextInputHook = this;
-        initMlKitDigitalInk();
-    }
-
-    private void clearTransientStatus() {
-        boolean isListeningNow = voiceController != null && voiceController.isListening();
-        if (statusTextView != null && !isListeningNow) {
-            statusTextView.setText("");
-            statusTextView.setVisibility(View.GONE);
-        }
-        if (hudPill != null) {
-            if (!isListeningNow) {
-                hudPill.setVisibility(View.GONE);
-            } else if (!padVisible) {
-                showHudPill("●", "#38BDF8", "Listening...", "#E0F2FE", true);
+        this.mPollRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (mDestroyed) {
+                    return;
+                }
+                pollBridgeUpdates();
+                mHandler.postDelayed(this, 250L);
             }
-        }
+        };
+
+        this.mVoiceController = new BFVoiceController(activity, this);
+        buildOverlayUi();
+        mHandler.postDelayed(mPollRunnable, 300L);
     }
 
-    private void pollBridgeFeedback() {
-        String st = BFBlenderBridge.consumeStatus();
-        if (st == null || st.isEmpty()) return;
-        if (st.startsWith("OK|")) {
-            flashFeedback(st.substring(3).trim(), BFVoiceController.STATUS_OK);
-        } else if (st.startsWith("ERR|")) {
-            flashFeedback(st.substring(4).trim(), BFVoiceController.STATUS_ERR);
-        } else {
-            flashFeedback(st, BFVoiceController.STATUS_INFO);
-        }
-    }
-
-    private void scheduleBridgeFeedback() {
-        handler.removeCallbacks(pollBridgeFeedbackTask);
-        handler.postDelayed(pollBridgeFeedbackTask, 140);
-    }
+    // --------------------------------------------------------------------------
+    // UI Construction Helpers
+    // --------------------------------------------------------------------------
 
     private int dp(int v) {
-        return Math.round(v * density);
+        return Math.round(TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, v, mActivity.getResources().getDisplayMetrics()
+        ));
     }
 
-    private GradientDrawable roundedBg(String hexColor, int radiusDp, String strokeHex) {
+    private GradientDrawable pillBg(int fillColor, int strokeColor, int radiusDp) {
         GradientDrawable gd = new GradientDrawable();
-        gd.setColor(Color.parseColor(hexColor));
+        gd.setColor(fillColor);
         gd.setCornerRadius(dp(radiusDp));
-        if (strokeHex != null) {
-            gd.setStroke(dp(1), Color.parseColor(strokeHex));
+        if (strokeColor != 0) {
+            gd.setStroke(dp(1), strokeColor);
         }
         return gd;
     }
 
-    /**
-     * Crisp, ZERO-CLIPPING button factory:
-     *   - setIncludeFontPadding(false) + zero vertical padding fixes the bottom-cut text bug!
-     *   - Uniform auto-size keeps labels large & sharp for low-vision users at ANY button height!
-     */
-    private TextView makeBtn(String label, String bgHex, String textHex, int minSp, int maxSp, View.OnClickListener onClick) {
-        TextView tv = new TextView(activity);
-        tv.setText(label);
-        tv.setTextColor(Color.parseColor(textHex));
+    private TextView makeChip(String text, int bgColor, int textColor, int padH, int padV) {
+        TextView tv = new TextView(mActivity);
+        tv.setText(text);
+        tv.setTextColor(textColor);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setGravity(Gravity.CENTER);
-        tv.setIncludeFontPadding(false);
-        tv.setMinHeight(0);
-        tv.setMinimumHeight(0);
-        tv.setPadding(dp(4), 0, dp(4), 0);
-        tv.setMaxLines(1);
-        tv.setFocusable(false);
-        tv.setFocusableInTouchMode(false);
-        tv.setBackground(roundedBg(bgHex, 7, "#475569"));
-        if (minSp < maxSp) {
-            tv.setAutoSizeTextTypeUniformWithConfiguration(minSp, maxSp, 1, TypedValue.COMPLEX_UNIT_SP);
-        } else {
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, maxSp);
-        }
-        if (onClick != null) {
-            tv.setOnClickListener(onClick);
-        }
+        tv.setPadding(dp(padH), dp(padV), dp(padH), dp(padV));
+        tv.setBackground(pillBg(bgColor, 0x33FFFFFF, 14));
         return tv;
     }
 
-    private void buildTopLeftKeysButton(ViewGroup rootLayout) {
-        floatingKeysBtn = makeBtn("KEYS", "#EB2563EB", "#FFFFFF", 10, 13, null);
+    private void buildOverlayUi() {
+        mOverlayRoot = new FrameLayout(mActivity);
+        FrameLayout.LayoutParams rootLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        );
+        mOverlayRoot.setLayoutParams(rootLp);
 
-        int defaultX = dp(38);
-        int defaultY = dp(28);
-        int savedX = prefs.getInt(KEY_KEYS_X, defaultX);
-        int savedY = prefs.getInt(KEY_KEYS_Y, defaultY);
-        savedX = Math.max(dp(2), Math.min(savedX, screenW - dp(66)));
-        savedY = Math.max(dp(2), Math.min(savedY, screenH - dp(38)));
+        // Top Floating HUD Pill Bar
+        mHudBar = new LinearLayout(mActivity);
+        mHudBar.setOrientation(LinearLayout.HORIZONTAL);
+        mHudBar.setGravity(Gravity.CENTER_VERTICAL);
+        mHudBar.setPadding(dp(8), dp(4), dp(8), dp(4));
+        mHudBar.setBackground(pillBg(0xD8151A22, 0x4458A6FF, 20));
 
-        RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(dp(58), dp(28));
-        lp.leftMargin = savedX;
-        lp.topMargin = savedY;
-        rootLayout.addView(floatingKeysBtn, lp);
+        mBtnKeys = makeChip("KEYS", 0xFF232B38, Color.WHITE, 10, 5);
+        mBtnClip = makeChip("CLIP", 0xFF232B38, Color.WHITE, 10, 5);
+        mBtnSteps = makeChip("STEPS", 0xFF232B38, Color.WHITE, 10, 5);
+        mBtnScripts = makeChip("SCRIPTS", 0xFF232B38, Color.WHITE, 10, 5);
+        mBtnMic = makeChip("MIC", 0xFF263829, 0xFF8FFFA0, 10, 5);
 
-        floatingKeysBtn.setOnTouchListener(new View.OnTouchListener() {
-            float downRawX, downRawY;
-            int startLeft, startTop;
-            boolean dragged;
+        mStatusDot = new View(mActivity);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(9), dp(9));
+        dotLp.setMargins(dp(8), 0, dp(5), 0);
+        mStatusDot.setLayoutParams(dotLp);
+        mStatusDot.setBackground(pillBg(0xFF2ECC71, 0, 5));
 
+        mStatusLabel = new TextView(mActivity);
+        mStatusLabel.setText("V18 Ready");
+        mStatusLabel.setTextColor(0xFFE6EDF3);
+        mStatusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        mStatusLabel.setSingleLine(true);
+        mStatusLabel.setMaxWidth(dp(220));
+
+        addHudChild(mBtnKeys, 3);
+        addHudChild(mBtnClip, 3);
+        addHudChild(mBtnSteps, 3);
+        addHudChild(mBtnScripts, 3);
+        addHudChild(mBtnMic, 4);
+        mHudBar.addView(mStatusDot);
+        mHudBar.addView(mStatusLabel);
+
+        FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        hudLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        hudLp.topMargin = dp(6);
+        mOverlayRoot.addView(mHudBar, hudLp);
+
+        // Docked Drawer Panel below HUD Pill
+        mDrawerContainer = new LinearLayout(mActivity);
+        mDrawerContainer.setOrientation(LinearLayout.VERTICAL);
+        mDrawerContainer.setPadding(dp(10), dp(8), dp(10), dp(10));
+        mDrawerContainer.setBackground(pillBg(0xEB11161E, 0x554DA3FF, 16));
+        mDrawerContainer.setVisibility(View.GONE);
+
+        FrameLayout.LayoutParams drawerLp = new FrameLayout.LayoutParams(
+            dp(540),
+            dp(290)
+        );
+        drawerLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        drawerLp.topMargin = dp(48);
+        mOverlayRoot.addView(mDrawerContainer, drawerLp);
+
+        buildKeysPanel();
+        buildClipPanel();
+        buildStepsPanel();
+        buildScriptsPanel();
+
+        mDrawerContainer.addView(mKeysPanel);
+        mDrawerContainer.addView(mClipPanel);
+        mDrawerContainer.addView(mStepsPanel);
+        mDrawerContainer.addView(mScriptsPanel);
+
+        wireHudListeners();
+        mRootLayout.addView(mOverlayRoot);
+    }
+
+    private void addHudChild(View v, int rightMarginDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        lp.rightMargin = dp(rightMarginDp);
+        mHudBar.addView(v, lp);
+    }
+
+    private void wireHudListeners() {
+        mBtnKeys.setOnClickListener(new View.OnClickListener() {
             @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                RelativeLayout.LayoutParams cur = (RelativeLayout.LayoutParams) floatingKeysBtn.getLayoutParams();
-                switch (event.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        downRawX = event.getRawX();
-                        downRawY = event.getRawY();
-                        startLeft = cur.leftMargin;
-                        startTop = cur.topMargin;
-                        dragged = false;
-                        return true;
-                    case MotionEvent.ACTION_MOVE:
-                        float dx = event.getRawX() - downRawX;
-                        float dy = event.getRawY() - downRawY;
-                        if (Math.hypot(dx, dy) > dp(8)) {
-                            dragged = true;
-                        }
-                        if (dragged) {
-                            cur.leftMargin = Math.max(dp(2), Math.min(Math.round(startLeft + dx), screenW - dp(66)));
-                            cur.topMargin = Math.max(dp(2), Math.min(Math.round(startTop + dy), screenH - dp(38)));
-                            floatingKeysBtn.setLayoutParams(cur);
-                        }
-                        return true;
-                    case MotionEvent.ACTION_UP:
-                        if (dragged) {
-                            prefs.edit()
-                                .putInt(KEY_KEYS_X, cur.leftMargin)
-                                .putInt(KEY_KEYS_Y, cur.topMargin)
-                                .apply();
-                        } else {
-                            autoOpenedForTextInput = false;
-                            setPadVisible(true);
-                        }
-                        return true;
+            public void onClick(View v) {
+                togglePanel(PANEL_KEYS);
+            }
+        });
+        mBtnClip.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                togglePanel(PANEL_CLIP);
+            }
+        });
+        mBtnSteps.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                togglePanel(PANEL_STEPS);
+            }
+        });
+        mBtnScripts.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                togglePanel(PANEL_SCRIPTS);
+            }
+        });
+        mBtnMic.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (mVoiceController != null) {
+                    mVoiceController.toggleListening();
                 }
-                return false;
             }
         });
     }
 
-
-    /**
-     * High-visibility Floating Voice Feedback Pill (visible when keyboard is CLOSED!):
-     *   - BIG Bright Green ✓ (#22C55E) on command success
-     *   - BIG Bright Yellow ✕ (#FACC15) on unrecognized / failed command (never dark red/black!)
-     *   - Compact STOP button when continuous MIC is active so user never needs to reopen KEYS!
-     */
-    private void buildFloatingHudPill(ViewGroup rootLayout) {
-        hudPill = new LinearLayout(activity);
-        hudPill.setOrientation(LinearLayout.HORIZONTAL);
-        hudPill.setGravity(Gravity.CENTER_VERTICAL);
-        hudPill.setBackground(roundedBg("#E8131A26", 14, "#38BDF8"));
-        hudPill.setPadding(dp(10), dp(4), dp(8), dp(4));
-        hudPill.setVisibility(View.GONE);
-        hudPill.setFocusable(false);
-
-        hudIconView = new TextView(activity);
-        hudIconView.setText("✓");
-        hudIconView.setTextColor(Color.parseColor("#22C55E"));
-        hudIconView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        hudIconView.setTypeface(Typeface.DEFAULT_BOLD);
-        hudIconView.setIncludeFontPadding(false);
-        hudIconView.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        icLp.rightMargin = dp(7);
-        hudPill.addView(hudIconView, icLp);
-
-        hudTextView = new TextView(activity);
-        hudTextView.setText("");
-        hudTextView.setTextColor(Color.parseColor("#FFFFFF"));
-        hudTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        hudTextView.setTypeface(Typeface.DEFAULT_BOLD);
-        hudTextView.setIncludeFontPadding(false);
-        hudTextView.setSingleLine(true);
-        hudTextView.setMaxWidth(dp(260));
-        LinearLayout.LayoutParams txLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        txLp.rightMargin = dp(8);
-        hudPill.addView(hudTextView, txLp);
-
-        hudStopBtn = makeBtn("STOP", "#0284C7", "#FFFFFF", 10, 12, v -> voiceController.stopListening());
-        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(dp(48), dp(24));
-        hudPill.addView(hudStopBtn, stLp);
-
-        RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.addRule(RelativeLayout.CENTER_HORIZONTAL);
-        lp.addRule(RelativeLayout.ALIGN_PARENT_TOP);
-        lp.topMargin = dp(28);
-        rootLayout.addView(hudPill, lp);
+    private void togglePanel(int panel) {
+        if (mActivePanel == panel) {
+            mActivePanel = PANEL_NONE;
+            mDrawerContainer.setVisibility(View.GONE);
+            hideSoftKeyboard();
+            if (mEnforceFullscreen != null) {
+                mEnforceFullscreen.run();
+            }
+        } else {
+            mActivePanel = panel;
+            mDrawerContainer.setVisibility(View.VISIBLE);
+            mKeysPanel.setVisibility(panel == PANEL_KEYS ? View.VISIBLE : View.GONE);
+            mClipPanel.setVisibility(panel == PANEL_CLIP ? View.VISIBLE : View.GONE);
+            mStepsPanel.setVisibility(panel == PANEL_STEPS ? View.VISIBLE : View.GONE);
+            mScriptsPanel.setVisibility(panel == PANEL_SCRIPTS ? View.VISIBLE : View.GONE);
+            if (panel == PANEL_STEPS) {
+                refreshStepsList();
+            } else if (panel == PANEL_SCRIPTS) {
+                refreshScriptsList();
+            }
+        }
+        updateHudHighlights();
     }
 
-    private void showHudPill(String icon, String iconHex, String text, String textHex, boolean showStop) {
-        if (hudPill == null) return;
-        hudIconView.setText(icon);
-        hudIconView.setTextColor(Color.parseColor(iconHex));
-        hudTextView.setText(text != null ? text : "");
-        hudTextView.setTextColor(Color.parseColor(textHex));
-        hudStopBtn.setVisibility(showStop ? View.VISIBLE : View.GONE);
-        String borderHex = "#22C55E".equals(iconHex) ? "#22C55E" : ("#FACC15".equals(iconHex) ? "#FACC15" : "#38BDF8");
-        hudPill.setBackground(roundedBg("#EB131A26", 14, borderHex));
-        hudPill.setVisibility(View.VISIBLE);
+    private void updateHudHighlights() {
+        int idle = 0xFF232B38;
+        int active = 0xFF1E88E5;
+        mBtnKeys.setBackground(pillBg(mActivePanel == PANEL_KEYS ? active : idle, 0x33FFFFFF, 14));
+        mBtnClip.setBackground(pillBg(mActivePanel == PANEL_CLIP ? active : idle, 0x33FFFFFF, 14));
+        mBtnSteps.setBackground(pillBg(mActivePanel == PANEL_STEPS ? active : idle, 0x33FFFFFF, 14));
+        mBtnScripts.setBackground(pillBg(mActivePanel == PANEL_SCRIPTS ? active : idle, 0x33FFFFFF, 14));
     }
 
-    private void buildPadPanel(ViewGroup rootLayout) {
-        final int minPadH = dp(185);
-        final int maxPadH = Math.max(dp(260), Math.round(screenH * 0.68f));
-        int defaultPadH = Math.max(dp(220), Math.min(Math.round(screenH * 0.50f), dp(285)));
-        int savedPadH = Math.max(minPadH, Math.min(prefs.getInt(KEY_PAD_HEIGHT_PX, defaultPadH), maxPadH));
+    private void setHudStatus(String msg, int kind) {
+        if (mStatusLabel != null && msg != null) {
+            mStatusLabel.setText(msg);
+        }
+        if (mStatusDot != null) {
+            int color = 0xFF2ECC71;
+            if (kind == STATUS_LISTENING) {
+                color = 0xFFFF5252;
+            } else if (kind == STATUS_BATCH) {
+                color = 0xFFFFB300;
+            } else if (kind == STATUS_EDIT) {
+                color = 0xFF29B6F6;
+            } else if (kind == STATUS_ERROR) {
+                color = 0xFFE53935;
+            }
+            mStatusDot.setBackground(pillBg(color, 0, 5));
+        }
+    }
 
-        padContainer = new LinearLayout(activity);
-        padContainer.setOrientation(LinearLayout.VERTICAL);
-        padContainer.setBackground(roundedBg("#F211151E", 11, "#475569"));
-        padContainer.setPadding(dp(6), dp(2), dp(6), dp(5));
-        padContainer.setVisibility(View.GONE);
-        padContainer.setClickable(true);
+    // --------------------------------------------------------------------------
+    // PANEL 1: KEYS (Blender Shortcuts & Modifiers)
+    // --------------------------------------------------------------------------
 
-        // --- 1. DRAG-RESIZE HANDLE ---
-        FrameLayout dragStrip = new FrameLayout(activity);
-        LinearLayout.LayoutParams dragLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(14));
-        final View handleBar = new View(activity);
-        handleBar.setBackground(roundedBg("#7B89A3", 3, null));
-        FrameLayout.LayoutParams hbLp = new FrameLayout.LayoutParams(dp(58), dp(4));
-        hbLp.gravity = Gravity.CENTER;
-        dragStrip.addView(handleBar, hbLp);
-        padContainer.addView(dragStrip, dragLp);
+    private void buildKeysPanel() {
+        mKeysPanel = new LinearLayout(mActivity);
+        mKeysPanel.setOrientation(LinearLayout.VERTICAL);
+        mKeysPanel.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
 
-        dragStrip.setOnTouchListener(new View.OnTouchListener() {
-            float downRawY;
-            int startHeight;
+        LinearLayout modRow = new LinearLayout(mActivity);
+        modRow.setOrientation(LinearLayout.HORIZONTAL);
+        mModCtrlBtn = makeChip("CTRL", 0xFF2B3442, Color.WHITE, 12, 6);
+        mModShiftBtn = makeChip("SHIFT", 0xFF2B3442, Color.WHITE, 12, 6);
+        mModAltBtn = makeChip("ALT", 0xFF2B3442, Color.WHITE, 12, 6);
+        TextView btnUndo = makeChip("UNDO", 0xFF3A2D1E, 0xFFFFD180, 12, 6);
+        TextView btnRedo = makeChip("REDO", 0xFF3A2D1E, 0xFFFFD180, 12, 6);
+        TextView btnEsc = makeChip("ESC", 0xFF422226, 0xFFFF8A80, 12, 6);
+        TextView btnEnter = makeChip("ENTER", 0xFF1B4332, 0xFF8FFFA0, 12, 6);
 
+        mModCtrlBtn.setOnClickListener(new View.OnClickListener() {
             @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                RelativeLayout.LayoutParams cur = (RelativeLayout.LayoutParams) padContainer.getLayoutParams();
-                switch (event.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        downRawY = event.getRawY();
-                        startHeight = cur.height;
-                        handleBar.setBackground(roundedBg("#FFD54F", 3, null));
-                        return true;
-                    case MotionEvent.ACTION_MOVE:
-                        float dy = dockedAtTop ? (event.getRawY() - downRawY) : (downRawY - event.getRawY());
-                        int newH = Math.max(minPadH, Math.min(Math.round(startHeight + dy), maxPadH));
-                        if (newH != cur.height) {
-                            cur.height = newH;
-                            padContainer.setLayoutParams(cur);
-                        }
-                        return true;
-                    case MotionEvent.ACTION_UP:
-                    case MotionEvent.ACTION_CANCEL:
-                        handleBar.setBackground(roundedBg("#7B89A3", 3, null));
-                        prefs.edit().putInt(KEY_PAD_HEIGHT_PX, cur.height).apply();
-                        return true;
-                }
-                return false;
+            public void onClick(View v) {
+                mCtrlHeld = !mCtrlHeld;
+                mModCtrlBtn.setBackground(pillBg(mCtrlHeld ? 0xFF1E88E5 : 0xFF2B3442, 0x33FFFFFF, 14));
+            }
+        });
+        mModShiftBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                mShiftHeld = !mShiftHeld;
+                mModShiftBtn.setBackground(pillBg(mShiftHeld ? 0xFF1E88E5 : 0xFF2B3442, 0x33FFFFFF, 14));
+            }
+        });
+        mModAltBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                mAltHeld = !mAltHeld;
+                mModAltBtn.setBackground(pillBg(mAltHeld ? 0xFF1E88E5 : 0xFF2B3442, 0x33FFFFFF, 14));
+            }
+        });
+        btnUndo.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                BFBlenderBridge.sendSimple("undo");
+                setHudStatus("Undo", STATUS_READY);
+            }
+        });
+        btnRedo.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                BFBlenderBridge.sendSimple("redo");
+                setHudStatus("Redo", STATUS_READY);
+            }
+        });
+        btnEsc.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                BFKeyInjector.sendKey(KeyEvent.KEYCODE_ESCAPE);
+            }
+        });
+        btnEnter.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                BFKeyInjector.sendKey(KeyEvent.KEYCODE_ENTER);
             }
         });
 
-        // --- 2. GBOARD-STYLE TOP BAR ---
-        LinearLayout topBar = new LinearLayout(activity);
+        addRowItems(modRow, new View[]{mModCtrlBtn, mModShiftBtn, mModAltBtn, btnUndo, btnRedo, btnEsc, btnEnter});
+        mKeysPanel.addView(modRow);
+
+        String[][] rows = new String[][]{
+            {"G", "R", "S", "E", "I", "X", "A", "TAB"},
+            {"CTRL+B", "CTRL+R", "SHIFT+D", "SHIFT+A", "M", "F", "K", "Z"},
+            {"NUM1", "NUM3", "NUM7", "NUM0", "NUM5", "NUM.", "DEL", "BKSP"}
+        };
+        for (int r = 0; r < rows.length; r++) {
+            LinearLayout row = new LinearLayout(mActivity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            rlp.topMargin = dp(8);
+            row.setLayoutParams(rlp);
+            for (int c = 0; c < rows[r].length; c++) {
+                final String label = rows[r][c];
+                TextView btn = makeChip(label, 0xFF1D2633, Color.WHITE, 8, 9);
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                blp.rightMargin = dp(4);
+                btn.setLayoutParams(blp);
+                btn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        dispatchKeyLabel(label);
+                    }
+                });
+                row.addView(btn);
+            }
+            mKeysPanel.addView(row);
+        }
+    }
+
+    private void addRowItems(LinearLayout row, View[] views) {
+        for (int i = 0; i < views.length; i++) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            lp.rightMargin = dp(5);
+            row.addView(views[i], lp);
+        }
+    }
+
+    private void dispatchKeyLabel(String label) {
+        boolean ctrl = mCtrlHeld;
+        boolean shift = mShiftHeld;
+        boolean alt = mAltHeld;
+        if ("CTRL+B".equals(label)) {
+            BFKeyInjector.executeShortcut("B", true, false, false);
+        } else if ("CTRL+R".equals(label)) {
+            BFKeyInjector.executeShortcut("R", true, false, false);
+        } else if ("SHIFT+D".equals(label)) {
+            BFKeyInjector.executeShortcut("D", false, true, false);
+        } else if ("SHIFT+A".equals(label)) {
+            BFKeyInjector.executeShortcut("A", false, true, false);
+        } else if ("TAB".equals(label)) {
+            BFKeyInjector.sendKey(KeyEvent.KEYCODE_TAB);
+        } else if ("DEL".equals(label)) {
+            BFKeyInjector.sendKey(KeyEvent.KEYCODE_FORWARD_DEL);
+        } else if ("BKSP".equals(label)) {
+            BFKeyInjector.sendBackspace(1);
+        } else if (label.startsWith("NUM")) {
+            String code = label.substring(3);
+            BFKeyInjector.executeNumpad(code, ctrl, shift, alt, 1);
+        } else {
+            BFKeyInjector.executeShortcut(label, ctrl, shift, alt);
+        }
+        mCtrlHeld = false;
+        mShiftHeld = false;
+        mAltHeld = false;
+        mModCtrlBtn.setBackground(pillBg(0xFF2B3442, 0x33FFFFFF, 14));
+        mModShiftBtn.setBackground(pillBg(0xFF2B3442, 0x33FFFFFF, 14));
+        mModAltBtn.setBackground(pillBg(0xFF2B3442, 0x33FFFFFF, 14));
+        setHudStatus("Key: " + label, STATUS_READY);
+    }
+
+    // --------------------------------------------------------------------------
+    // PANEL 2: CLIP (Clipboard Paste + Fast Batch RUN ALL + Save to SQLite)
+    // --------------------------------------------------------------------------
+
+    private void buildClipPanel() {
+        mClipPanel = new LinearLayout(mActivity);
+        mClipPanel.setOrientation(LinearLayout.VERTICAL);
+        mClipPanel.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        LinearLayout topBar = new LinearLayout(mActivity);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams topBarLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(32));
-        topBarLp.bottomMargin = dp(4);
 
-        modeToggleBtn = makeBtn("CMD", "#2E523A", "#C8F7D6", 10, 13, v -> setTextInputMode(!textInputMode, true));
+        TextView btnPaste = makeChip("PASTE", 0xFF263245, Color.WHITE, 10, 6);
+        TextView btnRunAll = makeChip("\u25B6 RUN ALL", 0xFF1E88E5, Color.WHITE, 12, 6);
+        TextView btnSave = makeChip("SAVE SCRIPT", 0xFF1F4E3D, 0xFFA7FFEB, 10, 6);
+        TextView btnClear = makeChip("CLEAR", 0xFF422226, 0xFFFF8A80, 10, 6);
 
-        LinearLayout centerSlot = new LinearLayout(activity);
-        centerSlot.setOrientation(LinearLayout.HORIZONTAL);
-        centerSlot.setGravity(Gravity.CENTER_VERTICAL);
+        mScriptTitleInput = new EditText(mActivity);
+        mScriptTitleInput.setHint("Script title...");
+        mScriptTitleInput.setHintTextColor(0x88CCCCCC);
+        mScriptTitleInput.setTextColor(Color.WHITE);
+        mScriptTitleInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        mScriptTitleInput.setSingleLine(true);
+        mScriptTitleInput.setPadding(dp(8), dp(4), dp(8), dp(4));
+        mScriptTitleInput.setBackground(pillBg(0xFF1B2330, 0x44FFFFFF, 10));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.rightMargin = dp(5);
+        mScriptTitleInput.setLayoutParams(tlp);
 
-        candidateStrip = new LinearLayout(activity);
-        candidateStrip.setOrientation(LinearLayout.HORIZONTAL);
-        candidateStrip.setGravity(Gravity.CENTER_VERTICAL);
-        centerSlot.addView(candidateStrip, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        addRowItems(topBar, new View[]{btnPaste, btnRunAll, btnSave, btnClear});
+        topBar.addView(mScriptTitleInput, 0);
+        mClipPanel.addView(topBar);
 
-        statusTextView = new TextView(activity);
-        statusTextView.setText("");
-        statusTextView.setTextColor(Color.parseColor("#FFD54F"));
-        statusTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        statusTextView.setTypeface(Typeface.DEFAULT_BOLD);
-        statusTextView.setIncludeFontPadding(false);
-        statusTextView.setSingleLine(true);
-        statusTextView.setGravity(Gravity.CENTER_VERTICAL);
-        statusTextView.setPadding(dp(8), 0, dp(4), 0);
-        statusTextView.setVisibility(View.GONE);
-        centerSlot.addView(statusTextView, new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        mClipInput = new EditText(mActivity);
+        mClipInput.setHint("Paste multi-step Blender commands (1 per line)...\nExample:\nAdd arch width 3 height 3.5\nMaterial stone\nGolden hour");
+        mClipInput.setHintTextColor(0x77B0BEC5);
+        mClipInput.setTextColor(0xFFE6EDF3);
+        mClipInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        mClipInput.setTypeface(Typeface.MONOSPACE);
+        mClipInput.setGravity(Gravity.TOP | Gravity.START);
+        mClipInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        mClipInput.setBackground(pillBg(0xFF0D1117, 0x3358A6FF, 10));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        );
+        clp.topMargin = dp(8);
+        mClipPanel.addView(mClipInput, clp);
 
-        dockToggleBtn = makeBtn("⬆", "#253042", "#93C5FD", 12, 15, v -> toggleDockPosition());
-        clipToggleBtn = makeBtn("CLIP", "#233042", "#FDE68A", 10, 13, v -> toggleClipboardPane());
-        clipToggleBtn.setOnLongClickListener(v -> {
-            quickPasteAndRunLatest();
-            return true;
-        });
-        padMicBtn = makeBtn("MIC", "#233042", "#FFFFFF", 10, 13, v -> voiceController.toggleListening());
-        padMicBtn.setOnLongClickListener(v -> {
-            voiceController.toggleSpeakEnabled();
-            return true;
-        });
-        TextView hideBtn = makeBtn("▼", "#353C4B", "#FFFFFF", 12, 15, v -> {
-            autoOpenedForTextInput = false;
-            setPadVisible(false);
-        });
-
-        addFixed(topBar, modeToggleBtn, dp(50), dp(31), dp(5));
-        topBar.addView(centerSlot, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        addFixed(topBar, dockToggleBtn, dp(36), dp(31), dp(4));
-        addFixed(topBar, clipToggleBtn, dp(48), dp(31), dp(4));
-        addFixed(topBar, padMicBtn, dp(50), dp(31), dp(4));
-        addFixed(topBar, hideBtn, dp(36), dp(31), 0);
-        padContainer.addView(topBar, topBarLp);
-
-        // --- 3. MIDDLE BODY: CRISP UNCLIPPED LEFT MODIFIERS + SPACIOUS BORDERED CANVAS / NUMPAD ---
-        LinearLayout body = new LinearLayout(activity);
-        body.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        bodyLp.bottomMargin = dp(4);
-
-        LinearLayout modCol = new LinearLayout(activity);
-        modCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams modColLp = new LinearLayout.LayoutParams(
-            dp(64), ViewGroup.LayoutParams.MATCH_PARENT);
-        modColLp.rightMargin = dp(6);
-
-        modCtrlBtn = makeBtn("CTRL", "#232936", "#E0E6F0", 10, 14, v -> {
-            modCtrl = !modCtrl;
-            refreshModifiers();
-        });
-        modShiftBtn = makeBtn("SHIFT", "#232936", "#E0E6F0", 10, 14, v -> {
-            modShift = !modShift;
-            refreshModifiers();
-        });
-        modAltBtn = makeBtn("ALT", "#232936", "#E0E6F0", 10, 14, v -> {
-            modAlt = !modAlt;
-            refreshModifiers();
-        });
-        TextView tabKeyBtn = makeBtn("TAB", "#26364A", "#90CAF9", 10, 14, v -> {
-            BFBlenderBridge.clearStatus();
-            BFKeyInjector.executeShortcut("TAB", modCtrl, modShift, modAlt);
-            clearModifiers();
-            scheduleBridgeFeedback();
-        });
-        TextView escKeyBtn = makeBtn("ESC", "#5F2424", "#FECACA", 10, 14, v -> {
-            cancelPendingRecognize();
-            inkCanvas.clearInk();
-            BFKeyInjector.sendKey(KeyEvent.KEYCODE_ESCAPE);
-            flashStatus("✓ ESC");
-        });
-
-        addWeightedV(modCol, modCtrlBtn, dp(4));
-        addWeightedV(modCol, modShiftBtn, dp(4));
-        addWeightedV(modCol, modAltBtn, dp(4));
-        addWeightedV(modCol, tabKeyBtn, dp(4));
-        addWeightedV(modCol, escKeyBtn, 0);
-        body.addView(modCol, modColLp);
-
-        contentHost = new FrameLayout(activity);
-        body.addView(contentHost, new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-
-        buildInkCanvas();
-        buildNumpadPane();
-        buildClipboardPane();
-        contentHost.addView(inkCanvas, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        contentHost.addView(numpadPane, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        contentHost.addView(clipboardPane, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        numpadPane.setVisibility(View.GONE);
-        clipboardPane.setVisibility(View.GONE);
-
-        padContainer.addView(body, bodyLp);
-
-        // --- 4. GBOARD-STYLE BOTTOM ROW ---
-        LinearLayout bottomBar = new LinearLayout(activity);
-        bottomBar.setOrientation(LinearLayout.HORIZONTAL);
-        bottomBar.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams botLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
-
-        numToggleBtn = makeBtn("123", "#253042", "#E2E8F0", 11, 15, v -> showTab(!showingNumpad));
-        spaceBarBtn = makeBtn("SEND", "#222938", "#CBD5E1", 11, 14, v -> handleSpacePressed());
-
-        bkspBtn = makeBtn("⌫", "#2B3240", "#FFFFFF", 14, 18, v -> {
-            if (inkCanvas.hasStrokes()) {
-                cancelPendingRecognize();
-                inkCanvas.clearInk();
-                flashStatus("Cleared ink");
-            } else {
-                BFKeyInjector.sendBackspace(1);
-                if (!currentWordBuffer.isEmpty()) {
-                    currentWordBuffer = currentWordBuffer.substring(0, currentWordBuffer.length() - 1);
-                }
-                if (lastCommittedChunkLen > 0) lastCommittedChunkLen--;
-            }
-        });
-        bkspBtn.setOnLongClickListener(v -> {
-            cancelPendingRecognize();
-            inkCanvas.clearInk();
-            currentWordBuffer = "";
-            lastCommittedChunk = "";
-            lastCommittedChunkLen = 0;
-            BFKeyInjector.sendClearTextField();
-            flashStatus("Field Cleared");
-            return true;
-        });
-
-        enterBtn = makeBtn("↵", "#1E6F43", "#FFFFFF", 15, 19, v -> handleEnterPressed());
-
-        addFixed(bottomBar, numToggleBtn, dp(74), dp(35), dp(6));
-        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(0, dp(35), 1f);
-        spLp.rightMargin = dp(6);
-        bottomBar.addView(spaceBarBtn, spLp);
-        addFixed(bottomBar, bkspBtn, dp(66), dp(35), dp(6));
-        addFixed(bottomBar, enterBtn, dp(70), dp(35), 0);
-
-        padContainer.addView(bottomBar, botLp);
-
-        RelativeLayout.LayoutParams padLp = new RelativeLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, savedPadH);
-        padLp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
-        padLp.leftMargin = dp(56);
-        padLp.rightMargin = dp(6);
-        padLp.bottomMargin = dp(4);
-        rootLayout.addView(padContainer, padLp);
-    }
-
-    private void buildInkCanvas() {
-        inkCanvas = new BFInkCanvasView(activity);
-        inkCanvas.setStrokeListener(new BFInkCanvasView.StrokeListener() {
+        btnPaste.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onStrokeStarted() {
-                cancelPendingRecognize();
-            }
-
-            @Override
-            public void onStrokeFinished(Ink inkSnapshot, int generation) {
-                pendingInk = inkSnapshot;
-                pendingInkGen = generation;
-                scheduleRecognize();
-            }
-        });
-    }
-
-    private void buildNumpadPane() {
-        numpadPane = new LinearLayout(activity);
-        numpadPane.setOrientation(LinearLayout.VERTICAL);
-
-        final String[][] labels = {
-            {"7 Top",   "8 Up",    "9 Opp",   "/ Iso",   "F3 Srch", "F2 Ren"},
-            {"4 Left",  "5 Ortho", "6 Right", "+ In",    "1 Vtx",   "2 Edg"},
-            {"1 Front", "2 Down",  "3 Side",  "- Out",   "3 Fac",   "Home"},
-            {"0 Cam",   ". Aim",   "~ View",  "G Move",  "R Rot",   "DEL"},
-        };
-        final String[][] actions = {
-            {"N:7", "N:8", "N:9", "N:/", "K:F3", "K:F2"},
-            {"N:4", "N:5", "N:6", "N:+", "K:1",  "K:2"},
-            {"N:1", "N:2", "N:3", "N:-", "K:3",  "K:HOME"},
-            {"N:0", "N:.", "K:~", "K:G", "K:R",  "K:X"},
-        };
-        final int[][] fallbacks = {
-            {KeyEvent.KEYCODE_NUMPAD_7, KeyEvent.KEYCODE_NUMPAD_8, KeyEvent.KEYCODE_NUMPAD_9,
-             KeyEvent.KEYCODE_NUMPAD_DIVIDE, KeyEvent.KEYCODE_F3, KeyEvent.KEYCODE_F2},
-            {KeyEvent.KEYCODE_NUMPAD_4, KeyEvent.KEYCODE_NUMPAD_5, KeyEvent.KEYCODE_NUMPAD_6,
-             KeyEvent.KEYCODE_NUMPAD_ADD, KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_2},
-            {KeyEvent.KEYCODE_NUMPAD_1, KeyEvent.KEYCODE_NUMPAD_2, KeyEvent.KEYCODE_NUMPAD_3,
-             KeyEvent.KEYCODE_NUMPAD_SUBTRACT, KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_MOVE_HOME},
-            {KeyEvent.KEYCODE_NUMPAD_0, KeyEvent.KEYCODE_NUMPAD_DOT, KeyEvent.KEYCODE_GRAVE,
-             KeyEvent.KEYCODE_G, KeyEvent.KEYCODE_R, KeyEvent.KEYCODE_X},
-        };
-
-        for (int r = 0; r < labels.length; r++) {
-            LinearLayout row = new LinearLayout(activity);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-            if (r < labels.length - 1) rowLp.bottomMargin = dp(4);
-
-            for (int c = 0; c < labels[r].length; c++) {
-                final String lbl = labels[r][c];
-                final String act = actions[r][c];
-                final int fb = fallbacks[r][c];
-                String bg = (c < 3) ? "#1F2633" : (c == 3 ? "#293345" : "#253A34");
-                if ("DEL".equals(lbl)) bg = "#5C2626";
-                TextView btn = makeBtn(lbl, bg, "#FFFFFF", 10, 15, v -> {
-                    BFBlenderBridge.clearStatus();
-                    if (act.startsWith("N:")) {
-                        BFKeyInjector.executeNumpad(act.substring(2), modCtrl, modShift, modAlt, fb);
-                    } else {
-                        BFKeyInjector.executeShortcut(act.substring(2), modCtrl, modShift, modAlt);
-                    }
-                    flashStatus("✓ " + lbl);
-                    clearModifiers();
-                    scheduleBridgeFeedback();
-                });
-                LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-                if (c < labels[r].length - 1) bLp.rightMargin = dp(4);
-                row.addView(btn, bLp);
-            }
-            numpadPane.addView(row, rowLp);
-        }
-    }
-
-
-    private void loadClipHistory() {
-        clipHistory.clear();
-        String raw = prefs.getString(KEY_CLIP_HISTORY, "");
-        if (raw == null || raw.isEmpty()) return;
-        try {
-            JSONArray arr = new JSONArray(raw);
-            for (int i = 0; i < arr.length() && i < MAX_CLIP_HISTORY; i++) {
-                String item = arr.optString(i, "").trim();
-                if (!item.isEmpty() && !clipHistory.contains(item)) {
-                    clipHistory.add(item);
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private void saveClipHistory() {
-        try {
-            JSONArray arr = new JSONArray();
-            for (int i = 0; i < clipHistory.size() && i < MAX_CLIP_HISTORY; i++) {
-                arr.put(clipHistory.get(i));
-            }
-            prefs.edit().putString(KEY_CLIP_HISTORY, arr.toString()).apply();
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private String readAndroidSystemClipboard() {
-        try {
-            ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null && cm.hasPrimaryClip()) {
-                ClipData clip = cm.getPrimaryClip();
-                if (clip != null && clip.getItemCount() > 0) {
-                    CharSequence cs = clip.getItemAt(0).coerceToText(activity);
-                    if (cs != null) {
-                        String text = cs.toString().trim();
-                        if (!text.isEmpty()) {
-                            return text;
-                        }
+            public void onClick(View v) {
+                ClipboardManager cm = (ClipboardManager) mActivity.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null && cm.hasPrimaryClip()) {
+                    ClipData cd = cm.getPrimaryClip();
+                    if (cd != null && cd.getItemCount() > 0 && cd.getItemAt(0).getText() != null) {
+                        mClipInput.setText(cd.getItemAt(0).getText().toString());
+                        setHudStatus("Pasted from clipboard", STATUS_READY);
                     }
                 }
             }
-        } catch (Throwable t) {
-            Log.w(TAG, "Clipboard read skipped", t);
-        }
-        return null;
-    }
-
-    private void syncSystemClipboard() {
-        String latest = readAndroidSystemClipboard();
-        if (latest != null && !latest.isEmpty()) {
-            clipHistory.remove(latest);
-            clipHistory.add(0, latest);
-            while (clipHistory.size() > MAX_CLIP_HISTORY) {
-                clipHistory.remove(clipHistory.size() - 1);
-            }
-            saveClipHistory();
-        }
-    }
-
-    private void buildClipboardPane() {
-        clipboardPane = new LinearLayout(activity);
-        clipboardPane.setOrientation(LinearLayout.VERTICAL);
-        clipboardPane.setBackground(roundedBg("#161D2B", 9, "#38BDF8"));
-        clipboardPane.setPadding(dp(6), dp(5), dp(6), dp(5));
-
-        LinearLayout header = new LinearLayout(activity);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(28));
-        hLp.bottomMargin = dp(4);
-
-        clipHeaderLabel = new TextView(activity);
-        clipHeaderLabel.setText("Clipboard — Tap item or press ↵ to Run");
-        clipHeaderLabel.setTextColor(Color.parseColor("#93C5FD"));
-        clipHeaderLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        clipHeaderLabel.setTypeface(Typeface.DEFAULT_BOLD);
-        clipHeaderLabel.setIncludeFontPadding(false);
-        clipHeaderLabel.setSingleLine(true);
-        header.addView(clipHeaderLabel, new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView runTopBtn = makeBtn("RUN", "#15803D", "#FFFFFF", 10, 12, v -> runTopClipboardItem());
-        TextView refreshBtn = makeBtn("↻", "#1E3A5F", "#93C5FD", 12, 15, v -> {
-            syncSystemClipboard();
-            refreshClipboardList();
-            flashFeedback("Clipboard refreshed", BFVoiceController.STATUS_INFO);
         });
-        TextView clearClipBtn = makeBtn("CLR", "#5C2626", "#FECACA", 10, 12, v -> {
-            clipHistory.clear();
-            saveClipHistory();
-            refreshClipboardList();
-            flashFeedback("History cleared", BFVoiceController.STATUS_INFO);
+        btnRunAll.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String body = mClipInput.getText().toString();
+                runBatchScript(body, "clip");
+            }
         });
-
-        addFixed(header, runTopBtn, dp(48), dp(26), dp(4));
-        addFixed(header, refreshBtn, dp(34), dp(26), dp(4));
-        addFixed(header, clearClipBtn, dp(44), dp(26), 0);
-        clipboardPane.addView(header, hLp);
-
-        ScrollView scroll = new ScrollView(activity);
-        scroll.setVerticalScrollBarEnabled(true);
-        scroll.setFocusable(false);
-
-        clipListContainer = new LinearLayout(activity);
-        clipListContainer.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(clipListContainer, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        clipboardPane.addView(scroll, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        btnSave.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String body = mClipInput.getText().toString().trim();
+                if (body.isEmpty()) {
+                    setHudStatus("Nothing to save", STATUS_ERROR);
+                    return;
+                }
+                String title = mScriptTitleInput.getText().toString().trim();
+                mStepStore.saveScript(title, body);
+                mScriptTitleInput.setText("");
+                setHudStatus("Saved script to SQLite", STATUS_READY);
+            }
+        });
+        btnClear.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                mClipInput.setText("");
+            }
+        });
     }
 
-    private void refreshClipboardList() {
-        if (clipListContainer == null) return;
-        clipListContainer.removeAllViews();
-
-        if (clipHeaderLabel != null) {
-            clipHeaderLabel.setText(textInputMode
-                ? "Clipboard (TXT Mode) — Tap to Paste in Search"
-                : "Clipboard (CMD Mode) — Tap or press ↵ to Run");
-        }
-
-        if (clipHistory.isEmpty()) {
-            TextView empty = new TextView(activity);
-            empty.setText("Copy any command (e.g. 'Add cube then size 4 by 2 by 0.2') from chat/notes, then tap ↻");
-            empty.setTextColor(Color.parseColor("#94A3B8"));
-            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            empty.setGravity(Gravity.CENTER);
-            empty.setPadding(dp(8), dp(18), dp(8), dp(18));
-            clipListContainer.addView(empty);
+    private void runBatchScript(String scriptBody, String tag) {
+        if (scriptBody == null || scriptBody.trim().isEmpty()) {
+            setHudStatus("Empty script", STATUS_ERROR);
             return;
         }
-
-        final String topItem = clipHistory.get(0);
-        String[] rawLines = topItem.split("[\\r\\n]+");
-        List<String> validLines = new ArrayList<>();
-        for (String rl : rawLines) {
-            String t = rl.trim();
-            if (!t.isEmpty() && !t.startsWith("#") && !t.startsWith("//")) {
-                validLines.add(t);
+        String[] rawLines = scriptBody.split("\\r?\\n");
+        List<String> cmds = new ArrayList<>();
+        for (int i = 0; i < rawLines.length; i++) {
+            String line = rawLines[i].trim();
+            if (!line.isEmpty() && !line.startsWith("#") && !line.startsWith("//")) {
+                cmds.add(BFBlenderBridge.fixCommandTypos(line));
             }
         }
-
-        if (!textInputMode && validLines.size() > 1) {
-            TextView runAllBtn = makeBtn(
-                "▶ RUN ALL (" + validLines.size() + " commands)",
-                "#15803D", "#FFFFFF", 11, 14,
-                v -> executeClipboardItem(topItem));
-            LinearLayout.LayoutParams raLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
-            raLp.bottomMargin = dp(5);
-            clipListContainer.addView(runAllBtn, raLp);
-
-            for (int i = 0; i < validLines.size(); i++) {
-                final String lineCmd = validLines.get(i);
-                addClipCard((i + 1) + ". " + lineCmd, lineCmd, "#1E293B", "#38BDF8");
-            }
+        if (cmds.isEmpty()) {
+            setHudStatus("No valid commands", STATUS_ERROR);
+            return;
         }
-
-        int startIdx = (!textInputMode && validLines.size() > 1) ? 1 : 0;
-        for (int i = startIdx; i < clipHistory.size(); i++) {
-            final String item = clipHistory.get(i);
-            String preview = item.replace("\r", " ").replace("\n", " ↵ ");
-            if (preview.length() > 78) {
-                preview = preview.substring(0, 75) + "...";
+        String batchId = tag + "_" + System.currentTimeMillis();
+        List<Long> stepIds = mStepStore.insertBatchSteps(batchId, cmds);
+        boolean sent = BFBlenderBridge.sendBatch(batchId, cmds, stepIds);
+        if (sent) {
+            setHudStatus("Batch queued: " + cmds.size() + " steps", STATUS_BATCH);
+            hideSoftKeyboard();
+            if (mActivePanel == PANEL_STEPS) {
+                refreshStepsList();
             }
-            String bg = (i == 0) ? "#1E3A5F" : "#1F2636";
-            String stroke = (i == 0) ? "#38BDF8" : "#475569";
-            String prefix = (i == 0) ? "★ " : "";
-            addClipCard(prefix + preview, item, bg, stroke);
-        }
-    }
-
-    private void addClipCard(String displayLabel, final String payload, String bgHex, String strokeHex) {
-        TextView card = new TextView(activity);
-        card.setText(displayLabel);
-        card.setTextColor(Color.parseColor("#F8FAFC"));
-        card.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        card.setTypeface(Typeface.DEFAULT_BOLD);
-        card.setIncludeFontPadding(false);
-        card.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        card.setPadding(dp(10), dp(7), dp(10), dp(7));
-        card.setMaxLines(2);
-        card.setFocusable(false);
-        card.setFocusableInTouchMode(false);
-        card.setBackground(roundedBg(bgHex, 7, strokeHex));
-        card.setOnClickListener(v -> executeClipboardItem(payload));
-
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(4);
-        clipListContainer.addView(card, lp);
-    }
-
-    private void toggleClipboardPane() {
-        if (showingClipboard) {
-            showClipboardPane(false);
         } else {
-            syncSystemClipboard();
-            showClipboardPane(true);
-            refreshClipboardList();
+            setHudStatus("Bridge not ready", STATUS_ERROR);
         }
     }
 
-    private void showClipboardPane(boolean show) {
-        showingClipboard = show;
-        if (show) {
-            showingNumpad = false;
-            inkCanvas.setVisibility(View.GONE);
-            numpadPane.setVisibility(View.GONE);
-            clipboardPane.setVisibility(View.VISIBLE);
-            clipToggleBtn.setBackground(roundedBg("#B45309", 7, "#FDE68A"));
-            numToggleBtn.setText("123");
-            numToggleBtn.setBackground(roundedBg("#253042", 7, "#60A5FA"));
+    // --------------------------------------------------------------------------
+    // PANEL 3: STEPS (SQLite Step History + Search + EDIT Glow + Blue Chip REBUILD)
+    // --------------------------------------------------------------------------
+
+    private void buildStepsPanel() {
+        mStepsPanel = new LinearLayout(mActivity);
+        mStepsPanel.setOrientation(LinearLayout.VERTICAL);
+        mStepsPanel.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        // Search & Clear top bar
+        LinearLayout searchBar = new LinearLayout(mActivity);
+        searchBar.setOrientation(LinearLayout.HORIZONTAL);
+        searchBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        mStepsSearchInput = new EditText(mActivity);
+        mStepsSearchInput.setHint("Search step #, object name, or command...");
+        mStepsSearchInput.setHintTextColor(0x88B0BEC5);
+        mStepsSearchInput.setTextColor(Color.WHITE);
+        mStepsSearchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        mStepsSearchInput.setSingleLine(true);
+        mStepsSearchInput.setPadding(dp(10), dp(5), dp(10), dp(5));
+        mStepsSearchInput.setBackground(pillBg(0xFF1B2330, 0x4458A6FF, 12));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        slp.rightMargin = dp(6);
+        mStepsSearchInput.setLayoutParams(slp);
+
+        TextView btnRefresh = makeChip("SYNC", 0xFF263245, Color.WHITE, 9, 5);
+        TextView btnClearSteps = makeChip("CLEAR", 0xFF422226, 0xFFFF8A80, 9, 5);
+
+        searchBar.addView(mStepsSearchInput);
+        addRowItems(searchBar, new View[]{btnRefresh, btnClearSteps});
+        mStepsPanel.addView(searchBar);
+
+        // Inline EDIT + Blue Chip REBUILD banner (hidden until EDIT is tapped)
+        mEditBanner = new LinearLayout(mActivity);
+        mEditBanner.setOrientation(LinearLayout.VERTICAL);
+        mEditBanner.setPadding(dp(8), dp(6), dp(8), dp(6));
+        mEditBanner.setBackground(pillBg(0xFF0E2439, 0xFF29B6F6, 12));
+        LinearLayout.LayoutParams eblp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        eblp.topMargin = dp(6);
+        mEditBanner.setLayoutParams(eblp);
+        mEditBanner.setVisibility(View.GONE);
+
+        mEditHeaderLabel = new TextView(mActivity);
+        mEditHeaderLabel.setTextColor(0xFF81D4FA);
+        mEditHeaderLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        mEditHeaderLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        mEditBanner.addView(mEditHeaderLabel);
+
+        LinearLayout editActionRow = new LinearLayout(mActivity);
+        editActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        editActionRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams earLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        earLp.topMargin = dp(4);
+        editActionRow.setLayoutParams(earLp);
+
+        mEditCommandInput = new EditText(mActivity);
+        mEditCommandInput.setTextColor(Color.WHITE);
+        mEditCommandInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        mEditCommandInput.setSingleLine(true);
+        mEditCommandInput.setPadding(dp(8), dp(5), dp(8), dp(5));
+        mEditCommandInput.setBackground(pillBg(0xFF0B1420, 0x664FC3F7, 10));
+        LinearLayout.LayoutParams ecLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ecLp.rightMargin = dp(6);
+        mEditCommandInput.setLayoutParams(ecLp);
+
+        // Prominent Blue Chip REBUILD button
+        TextView btnRebuild = makeChip("\u25B6 REBUILD", 0xFF1E88E5, Color.WHITE, 12, 6);
+        btnRebuild.setBackground(pillBg(0xFF1E88E5, 0xFF90CAF9, 16));
+        TextView btnCancelEdit = makeChip("CANCEL", 0xFF2C3542, 0xFFCFD8DC, 9, 6);
+
+        editActionRow.addView(mEditCommandInput);
+        addRowItems(editActionRow, new View[]{btnRebuild, btnCancelEdit});
+        mEditBanner.addView(editActionRow);
+        mStepsPanel.addView(mEditBanner);
+
+        // Scrollable Step Cards Container
+        ScrollView sv = new ScrollView(mActivity);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        );
+        svLp.topMargin = dp(6);
+        sv.setLayoutParams(svLp);
+
+        mStepsListContainer = new LinearLayout(mActivity);
+        mStepsListContainer.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(mStepsListContainer);
+        mStepsPanel.addView(sv);
+
+        mStepsSearchInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                refreshStepsList();
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+            }
+        });
+        btnRefresh.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pollBridgeUpdates();
+                refreshStepsList();
+            }
+        });
+        btnClearSteps.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                mStepStore.clearAllSteps();
+                cancelStepEdit();
+                refreshStepsList();
+                setHudStatus("Step history cleared", STATUS_READY);
+            }
+        });
+        btnRebuild.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                executeBlueChipRebuild();
+            }
+        });
+        btnCancelEdit.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                cancelStepEdit();
+            }
+        });
+    }
+
+    private void startStepEdit(BFStepStore.StepRecord step) {
+        if (step == null) {
+            return;
+        }
+        mEditingStep = step;
+        String targetObj = (step.objName == null || step.objName.isEmpty()) ? "(Scene)" : step.objName;
+        mEditHeaderLabel.setText("Editing #" + step.stepNum + "  \u2022  " + targetObj + " (Glowing in Blender)");
+        mEditCommandInput.setText(step.command);
+        mEditCommandInput.setSelection(mEditCommandInput.getText().length());
+        mEditBanner.setVisibility(View.VISIBLE);
+
+        if (step.objName != null && !step.objName.trim().isEmpty()) {
+            BFBlenderBridge.sendHighlightObject(step.objName);
+            setHudStatus("Highlighted: " + step.objName, STATUS_EDIT);
         } else {
-            clipboardPane.setVisibility(View.GONE);
-            inkCanvas.setVisibility(showingNumpad ? View.GONE : View.VISIBLE);
-            numpadPane.setVisibility(showingNumpad ? View.VISIBLE : View.GONE);
-            clipToggleBtn.setBackground(roundedBg("#233042", 7, "#475569"));
+            setHudStatus("Editing #" + step.stepNum, STATUS_EDIT);
         }
     }
 
-    private void runTopClipboardItem() {
-        syncSystemClipboard();
-        if (clipHistory.isEmpty()) {
-            flashFeedback("Clipboard is empty", BFVoiceController.STATUS_ERR);
-            return;
+    private void cancelStepEdit() {
+        mEditingStep = null;
+        if (mEditBanner != null) {
+            mEditBanner.setVisibility(View.GONE);
         }
-        refreshClipboardList();
-        executeClipboardItem(clipHistory.get(0));
+        BFBlenderBridge.sendClearHighlight();
+        setHudStatus("V18 Ready", STATUS_READY);
     }
 
-    private void quickPasteAndRunLatest() {
-        syncSystemClipboard();
-        if (clipHistory.isEmpty()) {
-            flashFeedback("Clipboard is empty", BFVoiceController.STATUS_ERR);
+    private void executeBlueChipRebuild() {
+        if (mEditingStep == null) {
             return;
         }
-        executeClipboardItem(clipHistory.get(0));
-    }
-
-    private void executeClipboardItem(String raw) {
-        if (raw == null || raw.trim().isEmpty()) {
-            flashFeedback("Empty clipboard item", BFVoiceController.STATUS_ERR);
+        String updatedCmd = BFBlenderBridge.fixCommandTypos(mEditCommandInput.getText().toString().trim());
+        if (updatedCmd.isEmpty()) {
+            setHudStatus("Command cannot be empty", STATUS_ERROR);
             return;
         }
-        String trimmed = raw.trim();
+        mStepStore.updateStepCommand(mEditingStep.id, updatedCmd);
 
-        if (textInputMode) {
-            String singleLine = trimmed.replace("\r", " ").replace("\n", " ");
-            BFKeyInjector.sendText(singleLine);
-            currentWordBuffer = currentWordBuffer + singleLine;
-            lastCommittedChunk = singleLine;
-            lastCommittedChunkLen = singleLine.length();
-            flashFeedback("Pasted: " + singleLine, BFVoiceController.STATUS_OK);
-            return;
-        }
-
-        if (trimmed.contains("\n") || trimmed.contains("\r")) {
-            voiceController.executeCommandText(trimmed, false);
-            return;
-        }
-
-        String cleanLine = trimmed.replaceFirst("^(?:\\d+[.)]\\s+|[-*•]\\s+)", "").trim();
-        if (cleanLine.isEmpty()) return;
-
-        if (BFKeyInjector.parseExactTransform(cleanLine) != null || BFKeyInjector.isSingleOrFuncKey(cleanLine)) {
-            dispatchRecognized(cleanLine, false);
-            return;
-        }
-
-        voiceController.executeCommandText(cleanLine, false);
-    }
-
-    private void toggleDockPosition() {
-        dockedAtTop = !dockedAtTop;
-        RelativeLayout.LayoutParams lp = (RelativeLayout.LayoutParams) padContainer.getLayoutParams();
-        if (lp != null) {
-            if (dockedAtTop) {
-                lp.removeRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
-                lp.addRule(RelativeLayout.ALIGN_PARENT_TOP);
-                lp.topMargin = dp(28);
-                lp.bottomMargin = 0;
-                dockToggleBtn.setText("⬇");
-                flashStatus("Keyboard Top (Timeline visible)");
+        String targetObj = mEditingStep.objName;
+        if (targetObj != null && !targetObj.trim().isEmpty()) {
+            List<String> objRecipe = mStepStore.getRecipeForObject(targetObj);
+            if (!objRecipe.isEmpty()) {
+                BFBlenderBridge.sendRebuildObject(targetObj, objRecipe, mEditingStep.id, updatedCmd);
+                setHudStatus("Rebuilding " + targetObj + " (" + objRecipe.size() + " steps)...", STATUS_BATCH);
             } else {
-                lp.removeRule(RelativeLayout.ALIGN_PARENT_TOP);
-                lp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
-                lp.topMargin = 0;
-                lp.bottomMargin = dp(4);
-                dockToggleBtn.setText("⬆");
-                flashStatus("Keyboard Bottom");
+                BFBlenderBridge.sendNaturalCommand(updatedCmd, mEditingStep.id);
+                setHudStatus("Re-running #" + mEditingStep.stepNum, STATUS_BATCH);
             }
-            padContainer.setLayoutParams(lp);
-        }
-    }
-
-    private void handleSpacePressed() {
-        if (inkCanvas.hasStrokes() && pendingInk != null) {
-            final boolean appendSpace = textInputMode;
-            cancelPendingRecognize();
-            recognizeNow(pendingInk, pendingInkGen, appendSpace, false);
-            return;
-        }
-        if (textInputMode) {
-            BFKeyInjector.sendText(" ");
-            currentWordBuffer = "";
-            lastCommittedChunk = "";
-            lastCommittedChunkLen = 0;
         } else {
-            flashStatus("Write shortcut first");
+            BFBlenderBridge.sendNaturalCommand(updatedCmd, mEditingStep.id);
+            setHudStatus("Re-running #" + mEditingStep.stepNum, STATUS_BATCH);
+        }
+
+        mEditingStep = null;
+        mEditBanner.setVisibility(View.GONE);
+        hideSoftKeyboard();
+        refreshStepsList();
+    }
+
+    private void refreshStepsList() {
+        if (mStepsListContainer == null) {
+            return;
+        }
+        mStepsListContainer.removeAllViews();
+        String filter = mStepsSearchInput != null ? mStepsSearchInput.getText().toString() : "";
+        List<BFStepStore.StepRecord> records = mStepStore.getSteps(filter, 200);
+        if (records.isEmpty()) {
+            TextView empty = new TextView(mActivity);
+            empty.setText("No steps yet. Run commands from CLIP, SCRIPTS, or MIC.");
+            empty.setTextColor(0x99B0BEC5);
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            empty.setPadding(dp(8), dp(14), dp(8), dp(14));
+            mStepsListContainer.addView(empty);
+            return;
+        }
+
+        for (int i = 0; i < records.size(); i++) {
+            final BFStepStore.StepRecord rec = records.get(i);
+            LinearLayout card = new LinearLayout(mActivity);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setPadding(dp(8), dp(6), dp(8), dp(6));
+            card.setBackground(pillBg(0xFF171E29, 0x26FFFFFF, 10));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            clp.bottomMargin = dp(5);
+            card.setLayoutParams(clp);
+
+            TextView tvNum = makeChip("#" + rec.stepNum, 0xFF233044, 0xFF90CAF9, 7, 3);
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            nlp.rightMargin = dp(6);
+            card.addView(tvNum, nlp);
+
+            String objLabel = (rec.objName == null || rec.objName.isEmpty()) ? "Scene" : rec.objName;
+            TextView tvObj = makeChip(objLabel, 0xFF153448, 0xFF4FC3F7, 7, 3);
+            LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            olp.rightMargin = dp(6);
+            card.addView(tvObj, olp);
+
+            TextView tvCmd = new TextView(mActivity);
+            tvCmd.setText(rec.command);
+            tvCmd.setTextColor(0xFFE6EDF3);
+            tvCmd.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            tvCmd.setSingleLine(true);
+            LinearLayout.LayoutParams cmdLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            cmdLp.rightMargin = dp(6);
+            card.addView(tvCmd, cmdLp);
+
+            TextView btnEdit = makeChip("EDIT", 0xFF1E88E5, Color.WHITE, 9, 4);
+            btnEdit.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    startStepEdit(rec);
+                }
+            });
+            card.addView(btnEdit);
+            mStepsListContainer.addView(card);
         }
     }
 
-    private void handleEnterPressed() {
-        if (showingClipboard) {
-            runTopClipboardItem();
-            return;
-        }
-        if (inkCanvas.hasStrokes() && pendingInk != null) {
-            cancelPendingRecognize();
-            recognizeNow(pendingInk, pendingInkGen, false, true);
-            return;
-        }
-        currentWordBuffer = "";
-        lastCommittedChunk = "";
-        lastCommittedChunkLen = 0;
-        BFKeyInjector.sendKey(KeyEvent.KEYCODE_ENTER);
-        flashStatus("✓ Enter");
+    // --------------------------------------------------------------------------
+    // PANEL 4: SCRIPTS (SQLite Saved Scripts Tab)
+    // --------------------------------------------------------------------------
+
+    private void buildScriptsPanel() {
+        mScriptsPanel = new LinearLayout(mActivity);
+        mScriptsPanel.setOrientation(LinearLayout.VERTICAL);
+        mScriptsPanel.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        mScriptsSearchInput = new EditText(mActivity);
+        mScriptsSearchInput.setHint("Search saved SQLite scripts...");
+        mScriptsSearchInput.setHintTextColor(0x88B0BEC5);
+        mScriptsSearchInput.setTextColor(Color.WHITE);
+        mScriptsSearchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        mScriptsSearchInput.setSingleLine(true);
+        mScriptsSearchInput.setPadding(dp(10), dp(5), dp(10), dp(5));
+        mScriptsSearchInput.setBackground(pillBg(0xFF1B2330, 0x4458A6FF, 12));
+        mScriptsPanel.addView(mScriptsSearchInput);
+
+        ScrollView sv = new ScrollView(mActivity);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        );
+        svLp.topMargin = dp(6);
+        sv.setLayoutParams(svLp);
+
+        mScriptsListContainer = new LinearLayout(mActivity);
+        mScriptsListContainer.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(mScriptsListContainer);
+        mScriptsPanel.addView(sv);
+
+        mScriptsSearchInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                refreshScriptsList();
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+            }
+        });
     }
+
+    private void refreshScriptsList() {
+        if (mScriptsListContainer == null) {
+            return;
+        }
+        mScriptsListContainer.removeAllViews();
+        String filter = mScriptsSearchInput != null ? mScriptsSearchInput.getText().toString() : "";
+        List<BFStepStore.SavedScript> scripts = mStepStore.getAllScripts(filter);
+        if (scripts.isEmpty()) {
+            TextView empty = new TextView(mActivity);
+            empty.setText("No saved scripts found. Use SAVE SCRIPT in CLIP tab.");
+            empty.setTextColor(0x99B0BEC5);
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            empty.setPadding(dp(8), dp(14), dp(8), dp(14));
+            mScriptsListContainer.addView(empty);
+            return;
+        }
+
+        for (int i = 0; i < scripts.size(); i++) {
+            final BFStepStore.SavedScript sc = scripts.get(i);
+            LinearLayout card = new LinearLayout(mActivity);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setPadding(dp(8), dp(7), dp(8), dp(7));
+            card.setBackground(pillBg(0xFF171E29, 0x26FFFFFF, 10));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            clp.bottomMargin = dp(5);
+            card.setLayoutParams(clp);
+
+            LinearLayout info = new LinearLayout(mActivity);
+            info.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            ilp.rightMargin = dp(6);
+            info.setLayoutParams(ilp);
+
+            TextView tvTitle = new TextView(mActivity);
+            tvTitle.setText(sc.title + " (" + sc.stepCount + " steps)");
+            tvTitle.setTextColor(Color.WHITE);
+            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            info.addView(tvTitle);
+
+            TextView tvPrev = new TextView(mActivity);
+            tvPrev.setText(sc.body.replace("\n", "  |  "));
+            tvPrev.setTextColor(0xFF90A4AE);
+            tvPrev.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            tvPrev.setSingleLine(true);
+            info.addView(tvPrev);
+
+            card.addView(info);
+
+            TextView btnLoad = makeChip("LOAD", 0xFF263245, Color.WHITE, 9, 4);
+            TextView btnRun = makeChip("\u25B6 RUN", 0xFF1E88E5, Color.WHITE, 10, 4);
+            TextView btnDel = makeChip("DEL", 0xFF422226, 0xFFFF8A80, 8, 4);
+
+            btnLoad.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    mClipInput.setText(sc.body);
+                    mScriptTitleInput.setText(sc.title);
+                    togglePanel(PANEL_CLIP);
+                    setHudStatus("Loaded: " + sc.title, STATUS_READY);
+                }
+            });
+            btnRun.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    runBatchScript(sc.body, "script");
+                }
+            });
+            btnDel.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    mStepStore.deleteScript(sc.id);
+                    refreshScriptsList();
+                }
+            });
+
+            addRowItems(card, new View[]{btnLoad, btnRun, btnDel});
+            mScriptsListContainer.addView(card);
+        }
+    }
+
+    // --------------------------------------------------------------------------
+    // Bridge Status & Step Ack Polling Loop
+    // --------------------------------------------------------------------------
+
+    private void pollBridgeUpdates() {
+        String st = BFBlenderBridge.consumeStatus();
+        if (st != null && !st.isEmpty()) {
+            int kind = STATUS_READY;
+            String low = st.toLowerCase(Locale.US);
+            if (low.contains("error") || low.contains("failed")) {
+                kind = STATUS_ERROR;
+            } else if (low.contains("batch ") && !low.contains("done")) {
+                kind = STATUS_BATCH;
+            } else if (low.contains("editing") || low.contains("glowing")) {
+                kind = STATUS_EDIT;
+            }
+            setHudStatus(st, kind);
+        }
+
+        List<BFBlenderBridge.StepAck> acks = BFBlenderBridge.consumeStepAcks();
+        if (!acks.isEmpty()) {
+            for (int i = 0; i < acks.size(); i++) {
+                BFBlenderBridge.StepAck a = acks.get(i);
+                if (a.stepId > 0) {
+                    mStepStore.updateStepResult(a.stepId, a.objName, a.ok ? "OK" : "ERR");
+                }
+            }
+            if (mActivePanel == PANEL_STEPS) {
+                refreshStepsList();
+            }
+        }
+    }
+
+    private void hideSoftKeyboard() {
+        try {
+            InputMethodManager imm = (InputMethodManager) mActivity.getSystemService(Context.INPUT_METHOD_SERVICE);
+            View focus = mActivity.getCurrentFocus();
+            if (imm != null && focus != null) {
+                imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    // --------------------------------------------------------------------------
+    // SDLActivity.BFTextInputHook & Activity Lifecycle (V17 Compatible)
+    // --------------------------------------------------------------------------
 
     @Override
     public boolean onShowTextInput() {
-        handler.post(() -> {
-            if (!padVisible) {
-                autoOpenedForTextInput = true;
-                setPadVisible(true);
-            }
-            showTab(false);
-            setTextInputMode(true, false);
-            currentWordBuffer = "";
-            lastCommittedChunk = "";
-            lastCommittedChunkLen = 0;
-        });
-        return true;
+        mTextInputMode = true;
+        return false;
     }
 
     @Override
     public void onHideTextInput() {
-        handler.post(() -> {
-            currentWordBuffer = "";
-            lastCommittedChunk = "";
-            lastCommittedChunkLen = 0;
-            if (textInputMode) {
-                setTextInputMode(false, false);
-            }
-            if (autoOpenedForTextInput) {
-                autoOpenedForTextInput = false;
-                setPadVisible(false);
-            }
-        });
+        mTextInputMode = false;
     }
 
-    private void initMlKitDigitalInk() {
-        try {
-            DigitalInkRecognitionModelIdentifier id =
-                DigitalInkRecognitionModelIdentifier.fromLanguageTag("en-US");
-            if (id == null) return;
-            mlModel = DigitalInkRecognitionModel.builder(id).build();
-            RemoteModelManager mgr = RemoteModelManager.getInstance();
-            mgr.isModelDownloaded(mlModel)
-                .addOnSuccessListener(downloaded -> {
-                    if (Boolean.TRUE.equals(downloaded)) {
-                        createRecognizer();
-                    } else {
-                        flashStatus("Downloading ink model...");
-                        DownloadConditions cond = new DownloadConditions.Builder().build();
-                        mgr.download(mlModel, cond)
-                            .addOnSuccessListener(unused -> createRecognizer())
-                            .addOnFailureListener(e -> {
-                                Log.e(TAG, "ML Kit download failed", e);
-                                flashStatus("Connect net once for ink model");
-                            });
-                    }
-                })
-                .addOnFailureListener(e -> Log.e(TAG, "ML Kit check failed", e));
-        } catch (MlKitException e) {
-            Log.e(TAG, "ML Kit identifier error", e);
+    public void onRequestPermissionsResult(int requestCode, int[] grantResults) {
+        boolean granted = grantResults != null && grantResults.length > 0 && grantResults[0] == 0;
+        if (mVoiceController != null) {
+            mVoiceController.onPermissionResult(requestCode, granted);
         }
     }
 
-    private void createRecognizer() {
-        try {
-            mlRecognizer = DigitalInkRecognition.getClient(
-                DigitalInkRecognizerOptions.builder(mlModel).build());
-            mlReady = true;
-        } catch (Throwable t) {
-            Log.e(TAG, "Recognizer creation failed", t);
+    public boolean onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (mVoiceController != null) {
+            mVoiceController.onActivityResult(requestCode, resultCode, data);
+            return true;
+        }
+        return false;
+    }
+
+    public void destroy() {
+        mDestroyed = true;
+        mHandler.removeCallbacks(mPollRunnable);
+        BFBlenderBridge.sendClearHighlight();
+        if (mVoiceController != null) {
+            mVoiceController.destroy();
+            mVoiceController = null;
+        }
+        if (mOverlayRoot != null && mRootLayout != null) {
+            mRootLayout.removeView(mOverlayRoot);
         }
     }
 
-    private void cancelPendingRecognize() {
-        if (recognizeTask != null) {
-            handler.removeCallbacks(recognizeTask);
-            recognizeTask = null;
-        }
-    }
-
-    private void scheduleRecognize() {
-        cancelPendingRecognize();
-        long delay = textInputMode ? TXT_RECOGNIZE_DELAY_MS : CMD_RECOGNIZE_DELAY_MS;
-        recognizeTask = () -> {
-            if (pendingInk != null && !inkCanvas.isActivelyDrawing()) {
-                recognizeNow(pendingInk, pendingInkGen, false, false);
-            }
-        };
-        handler.postDelayed(recognizeTask, delay);
-    }
-
-    private void recognizeNow(final Ink inkToRecognize, final int gen, final boolean appendSpaceAfter, final boolean sendEnterAfter) {
-        if (!mlReady || mlRecognizer == null) {
-            flashStatus("Ink model loading...");
-            return;
-        }
-        // Clear canvas synchronously NOW (only if user is NOT actively drawing a new stroke!)
-        // so async ML Kit callbacks can NEVER kill a live stroke mid-draw!
-        if (!inkCanvas.clearInkIfGeneration(gen)) {
-            return;
-        }
-        pendingInk = null;
-        pendingInkGen = -1;
-
-        float cw = Math.max(100f, inkCanvas.getWidth());
-        float ch = Math.max(80f, inkCanvas.getHeight());
-        String preCtx = textInputMode ? currentWordBuffer : "";
-
-        RecognitionContext ctx = RecognitionContext.builder()
-            .setPreContext(preCtx)
-            .setWritingArea(new WritingArea(cw, ch))
-            .build();
-
-        mlRecognizer.recognize(inkToRecognize, ctx)
-            .addOnSuccessListener(result -> {
-                List<RecognitionCandidate> cands = result.getCandidates();
-                if (cands == null || cands.isEmpty()) {
-                    return;
-                }
-                String chosen = pickBestCandidate(cands);
-                populateCandidateChips(cands, chosen);
-                dispatchRecognized(chosen, false);
-
-                if (appendSpaceAfter && textInputMode) {
-                    handler.postDelayed(() -> {
-                        BFKeyInjector.sendText(" ");
-                        currentWordBuffer = "";
-                        lastCommittedChunk = "";
-                        lastCommittedChunkLen = 0;
-                    }, 90);
-                }
-                if (sendEnterAfter && textInputMode) {
-                    handler.postDelayed(() -> {
-                        BFKeyInjector.sendKey(KeyEvent.KEYCODE_ENTER);
-                        currentWordBuffer = "";
-                        lastCommittedChunk = "";
-                        lastCommittedChunkLen = 0;
-                    }, 150);
-                }
-            })
-            .addOnFailureListener(e -> Log.e(TAG, "Recognition error", e));
-    }
-
-    private String pickBestCandidate(List<RecognitionCandidate> cands) {
-        String top = cands.get(0).getText().trim();
-        if (textInputMode) {
-            return top;
-        }
-
-        if ("5".equals(top) && cands.size() > 1) {
-            String second = cands.get(1).getText().trim();
-            if ("S".equalsIgnoreCase(second)) {
-                return "S";
-            }
-        }
-
-        if (top.length() >= 2) {
-            int limit = Math.min(5, cands.size());
-            for (int i = 0; i < limit; i++) {
-                String t = cands.get(i).getText().trim().replaceAll("\\s+", "").toUpperCase();
-                if (BFKeyInjector.parseExactTransform(t) != null && t.equals(BFKeyInjector.sanitizeCmdCandidate(t))) {
-                    return t;
-                }
-            }
-            for (int i = 0; i < limit; i++) {
-                String raw = cands.get(i).getText().trim();
-                BFKeyInjector.ParsedTransform pt = BFKeyInjector.parseExactTransform(raw);
-                if (pt != null) {
-                    return pt.displayLabel;
-                }
-            }
-        }
-        return top;
-    }
-
-    private void populateCandidateChips(List<RecognitionCandidate> cands, final String committedText) {
-        candidateStrip.removeAllViews();
-        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
-        int added = 0;
-        for (int i = 0; i < cands.size() && added < 3; i++) {
-            final String rawText = cands.get(i).getText().trim();
-            if (rawText.isEmpty()) continue;
-            final String display = textInputMode ? rawText : BFKeyInjector.sanitizeCmdCandidate(rawText);
-            String dedupKey = display.toLowerCase(java.util.Locale.US);
-            if (!seen.add(dedupKey)) continue;
-            added++;
-            final boolean isAlreadyActive = display.equalsIgnoreCase(committedText);
-            TextView chip = makeBtn(display, isAlreadyActive ? "#254E8A" : "#1E2534", "#FFFFFF", 10, 12, v -> {
-                // In TXT mode: tapping the active blue chip re-inserts it (great when user places cursor after writing!),
-                // while tapping an alternate chip replaces the previous chunk cleanly!
-                if (textInputMode && display.equals(lastCommittedChunk)) {
-                    BFKeyInjector.sendText(display);
-                    currentWordBuffer = currentWordBuffer + display;
-                    flashFeedback(display, BFVoiceController.STATUS_OK);
-                    return;
-                }
-                dispatchRecognized(display, true);
-            });
-            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
-            cLp.rightMargin = dp(4);
-            chip.setPadding(dp(8), 0, dp(8), 0);
-            candidateStrip.addView(chip, cLp);
-        }
-    }
-
-    private void dispatchRecognized(String text, boolean fromAltChip) {
-        if (text == null || text.trim().isEmpty()) return;
-        String clean = text.trim();
-
-        if (textInputMode) {
-            if (fromAltChip && lastCommittedChunkLen > 0) {
-                BFKeyInjector.replaceLastText(lastCommittedChunkLen, clean);
-                if (currentWordBuffer.length() >= lastCommittedChunkLen) {
-                    currentWordBuffer = currentWordBuffer.substring(0, currentWordBuffer.length() - lastCommittedChunkLen) + clean;
-                } else {
-                    currentWordBuffer = clean;
-                }
-            } else {
-                BFKeyInjector.sendText(clean);
-                currentWordBuffer = currentWordBuffer + clean;
-            }
-            lastCommittedChunk = clean;
-            lastCommittedChunkLen = clean.length();
-            return;
-        }
-
-        // CMD mode:
-        // 1. Exact Multi-Letter Transform (e.g. SX5, SY10, SZ-2, RZ45, GZ3)
-        BFKeyInjector.ParsedTransform pt = BFKeyInjector.parseExactTransform(clean);
-        if (pt != null && !modCtrl && !modShift && !modAlt) {
-            boolean undoPrevFirst = fromAltChip && (System.currentTimeMillis() - lastTransformAppliedMs) < 10000L;
-            if (undoPrevFirst) {
-                BFBlenderBridge.sendSimple("undo");
-                handler.postDelayed(() -> {
-                    BFKeyInjector.executeTransform(pt.op, pt.axis, pt.value);
-                    lastTransformAppliedMs = System.currentTimeMillis();
-                    flashStatus("✓ " + pt.displayLabel);
-                }, 90);
-            } else {
-                BFKeyInjector.executeTransform(pt.op, pt.axis, pt.value);
-                lastTransformAppliedMs = System.currentTimeMillis();
-                flashStatus("✓ " + pt.displayLabel);
-            }
-            return;
-        }
-
-        // 2. ANY Real Blender Keymap Shortcut (A-Z, 0-9, F1-F12, symbols + Ctrl/Shift/Alt!)
-        String norm = BFKeyInjector.sanitizeCmdCandidate(clean);
-        if (BFKeyInjector.isSingleOrFuncKey(norm)) {
-            BFBlenderBridge.clearStatus();
-            String sent = BFKeyInjector.executeShortcut(norm, modCtrl, modShift, modAlt);
-            if (!sent.isEmpty()) {
-                flashStatus("✓ " + sent);
-                clearModifiers();
-                scheduleBridgeFeedback();
-            }
-            return;
-        }
-
-        // 3. ANY Real Blender Operator written by name in CMD mode (e.g. "Spin", "Subdivide", "Add cube")
-        if (voiceController.tryExecuteUniversalCommand(clean, false)) {
-            clearModifiers();
-            return;
-        }
-
-        flashStatus("Tap TXT for: " + clean);
-    }
-
-    private void setTextInputMode(boolean txtMode, boolean showToast) {
-        textInputMode = txtMode;
-        currentWordBuffer = "";
-        lastCommittedChunk = "";
-        lastCommittedChunkLen = 0;
-        inkCanvas.setTxtModeVisual(txtMode);
-        if (textInputMode) {
-            modeToggleBtn.setText("TXT");
-            modeToggleBtn.setBackground(roundedBg("#92400E", 7, "#FCD34D"));
-            inkCanvas.setHintText("TXT Mode — write words (Search / File / Rename) • SPACE for next word");
-            spaceBarBtn.setText("SPACE");
-            if (showToast) flashStatus("TXT Mode");
-        } else {
-            modeToggleBtn.setText("CMD");
-            modeToggleBtn.setBackground(roundedBg("#2E523A", 7, "#66BB6A"));
-            inkCanvas.setHintText("CMD — Any Blender shortcut (G, R, S, Ctrl+Tab, SX5, F3)");
-            spaceBarBtn.setText("SEND");
-            if (showToast) flashStatus("CMD Mode");
-        }
-        if (showingClipboard) {
-            refreshClipboardList();
-        }
-    }
-
-    private void showTab(boolean numpad) {
-        showingClipboard = false;
-        if (clipboardPane != null) {
-            clipboardPane.setVisibility(View.GONE);
-        }
-        if (clipToggleBtn != null) {
-            clipToggleBtn.setBackground(roundedBg("#233042", 7, "#475569"));
-        }
-        showingNumpad = numpad;
-        inkCanvas.setVisibility(numpad ? View.GONE : View.VISIBLE);
-        numpadPane.setVisibility(numpad ? View.VISIBLE : View.GONE);
-        numToggleBtn.setText(numpad ? "ABC" : "123");
-        numToggleBtn.setBackground(roundedBg(numpad ? "#2563EB" : "#253042", 7, "#60A5FA"));
-    }
-
-    private void refreshModifiers() {
-        modCtrlBtn.setBackground(roundedBg(modCtrl ? "#D97706" : "#232936", 7, modCtrl ? "#FDE68A" : "#475569"));
-        modShiftBtn.setBackground(roundedBg(modShift ? "#D97706" : "#232936", 7, modShift ? "#FDE68A" : "#475569"));
-        modAltBtn.setBackground(roundedBg(modAlt ? "#D97706" : "#232936", 7, modAlt ? "#FDE68A" : "#475569"));
-    }
-
-    private void clearModifiers() {
-        if (modCtrl || modShift || modAlt) {
-            modCtrl = false;
-            modShift = false;
-            modAlt = false;
-            refreshModifiers();
-        }
-    }
-
-    public void setPadVisible(boolean visible) {
-        padVisible = visible;
-        padContainer.setVisibility(visible ? View.VISIBLE : View.GONE);
-        floatingKeysBtn.setVisibility(visible ? View.GONE : View.VISIBLE);
-        if (visible) {
-            syncSystemClipboard();
-            if (showingClipboard) {
-                refreshClipboardList();
-            }
-            if (hudPill != null) {
-                hudPill.setVisibility(View.GONE);
-            }
-            if (BFBlenderBridge.isTextUiActive() && !textInputMode) {
-                showTab(false);
-                setTextInputMode(true, false);
-            }
-        } else {
-            if (hudPill != null && voiceController != null && voiceController.isListening()) {
-                showHudPill("●", "#38BDF8", "Listening...", "#E0F2FE", true);
-            }
-            cancelPendingRecognize();
-            inkCanvas.clearInk();
-            candidateStrip.removeAllViews();
-            if (textInputMode && !autoOpenedForTextInput) {
-                setTextInputMode(false, false);
-            }
-        }
-        if (enforceFullscreen != null) {
-            handler.postDelayed(enforceFullscreen, 120);
-        }
-    }
-
-    private void flashStatus(String msg) {
-        int kind = (msg != null && msg.startsWith("✓")) ? BFVoiceController.STATUS_OK : BFVoiceController.STATUS_INFO;
-        String clean = (msg != null && msg.startsWith("✓ ")) ? msg.substring(2) : msg;
-        flashFeedback(clean, kind);
-    }
-
-    private void flashFeedback(String msg, int statusKind) {
-        handler.post(() -> {
-            handler.removeCallbacks(clearStatusTask);
-            boolean isOk = (statusKind == BFVoiceController.STATUS_OK);
-            boolean isErr = (statusKind == BFVoiceController.STATUS_ERR);
-            String prefix = isOk ? "✓ " : (isErr ? "✕ " : "");
-            String textColor = isOk ? "#4ADE80" : (isErr ? "#FACC15" : "#E0F2FE");
-
-            if (isOk && padContainer != null) {
-                try {
-                    padContainer.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                } catch (Throwable ignored) {}
-            }
-
-            if (statusTextView != null) {
-                if (msg == null || msg.isEmpty()) {
-                    statusTextView.setText("");
-                    statusTextView.setVisibility(View.GONE);
-                } else {
-                    statusTextView.setTextColor(Color.parseColor(textColor));
-                    statusTextView.setText(prefix + msg);
-                    statusTextView.setVisibility(View.VISIBLE);
-                }
-            }
-
-            // When keyboard is CLOSED, show the high-contrast Floating Voice Pill!
-            if (!padVisible && hudPill != null) {
-                boolean micOn = voiceController != null && voiceController.isListening();
-                if (msg != null && !msg.isEmpty()) {
-                    String icon = isOk ? "✓" : (isErr ? "✕" : "●");
-                    String iconHex = isOk ? "#22C55E" : (isErr ? "#FACC15" : "#38BDF8");
-                    showHudPill(icon, iconHex, msg, textColor, micOn);
-                } else if (micOn) {
-                    showHudPill("●", "#38BDF8", "Listening...", "#E0F2FE", true);
-                } else {
-                    hudPill.setVisibility(View.GONE);
-                }
-            }
-
-            if (msg != null && !msg.isEmpty()) {
-                handler.postDelayed(clearStatusTask, isErr ? 3000 : 2200);
-            }
-        });
-    }
-
-    private static void addFixed(LinearLayout parent, View child, int w, int h, int rightMargin) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(w, h);
-        lp.rightMargin = rightMargin;
-        parent.addView(child, lp);
-    }
-
-    private static void addWeightedV(LinearLayout parent, View child, int bottomMargin) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        lp.bottomMargin = bottomMargin;
-        parent.addView(child, lp);
-    }
+    // --------------------------------------------------------------------------
+    // BFVoiceController.Listener (V17 Compatible)
+    // --------------------------------------------------------------------------
 
     @Override
-    public void onVoiceStateChanged(boolean active, String statusText, int statusKind) {
-        handler.post(() -> {
-            if (padMicBtn != null) {
-                padMicBtn.setText(active ? "STOP" : "MIC");
-                padMicBtn.setBackground(roundedBg(
-                    active ? "#0284C7" : "#233042",
-                    7,
-                    active ? "#7DD3FC" : "#475569"));
+    public void onVoiceStateChanged(final boolean active, final String statusText, final int statusKind) {
+        mHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (mBtnMic != null) {
+                    mBtnMic.setBackground(pillBg(active ? 0xFFB71C1C : 0xFF263829, 0x44FFFFFF, 14));
+                    mBtnMic.setText(active ? "REC" : "MIC");
+                }
+                setHudStatus(
+                    (statusText == null || statusText.isEmpty()) ? (active ? "Listening..." : "V18 Ready") : statusText,
+                    active ? STATUS_LISTENING : (statusKind < 0 ? STATUS_ERROR : STATUS_READY)
+                );
             }
-            flashFeedback(statusText, statusKind);
         });
     }
 
     @Override
-    public void onToggleKeyboardRequested(boolean open) {
-        handler.post(() -> {
-            autoOpenedForTextInput = false;
-            setPadVisible(open);
+    public void onToggleKeyboardRequested(final boolean open) {
+        mHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (open && mActivePanel != PANEL_KEYS) {
+                    togglePanel(PANEL_KEYS);
+                } else if (!open && mActivePanel == PANEL_KEYS) {
+                    togglePanel(PANEL_KEYS);
+                }
+            }
         });
     }
 
     @Override
     public boolean isTextDictationMode() {
-        return textInputMode;
+        return mTextInputMode;
     }
 
     @Override
-    public void onDictatedText(String text) {
-        if (text == null || text.isEmpty()) return;
-        BFKeyInjector.sendText(text);
-        currentWordBuffer = "";
-        lastCommittedChunk = text;
-        lastCommittedChunkLen = text.length();
-    }
-
-    public void onRequestPermissionsResult(int requestCode, int[] grantResults) {
-        boolean granted = grantResults != null && grantResults.length > 0
-            && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
-        voiceController.onPermissionResult(requestCode, granted);
-    }
-
-    public boolean onActivityResult(int requestCode, int resultCode, Intent data) {
-        return voiceController.onActivityResult(requestCode, resultCode, data);
-    }
-
-    public void destroy() {
-        SDLActivity.bfTextInputHook = null;
-        cancelPendingRecognize();
-        handler.removeCallbacks(clearStatusTask);
-        handler.removeCallbacks(pollBridgeFeedbackTask);
-        voiceController.destroy();
-        if (mlRecognizer != null) {
-            try { mlRecognizer.close(); } catch (Throwable ignored) {}
-            mlRecognizer = null;
+    public void onDictatedText(final String text) {
+        if (text == null || text.trim().isEmpty()) {
+            return;
         }
+        mHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                String fixed = BFBlenderBridge.fixCommandTypos(text);
+                if (mTextInputMode) {
+                    BFKeyInjector.sendText(fixed);
+                    setHudStatus("Dictated: " + fixed, STATUS_READY);
+                    return;
+                }
+                long sid = mStepStore.insertStep("voice", "", fixed, "QUEUED");
+                BFBlenderBridge.sendNaturalCommand(fixed, sid);
+                setHudStatus("Voice: " + fixed, STATUS_READY);
+                if (mActivePanel == PANEL_STEPS) {
+                    refreshStepsList();
+                }
+            }
+        });
     }
 }
