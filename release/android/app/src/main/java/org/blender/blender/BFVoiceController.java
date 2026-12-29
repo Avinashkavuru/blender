@@ -34,7 +34,7 @@ public final class BFVoiceController {
     public static final int STATUS_ERR = 2;
 
     private static final String TAG = "BFVoice";
-    private static final long LISTEN_WATCHDOG_MS = 10000L;
+    private static final long LISTEN_WATCHDOG_MS = 25000L;
 
     public interface Listener {
         void onVoiceStateChanged(boolean active, String statusText, int statusKind);
@@ -86,11 +86,18 @@ public final class BFVoiceController {
 
     public void toggleVoiceLanguage() {
         teluguVoiceMode = !teluguVoiceMode;
-        String label = teluguVoiceMode ? "Voice: తెలుగు (te-IN)" : "Voice: English (en-IN)";
+        String label;
+        if (teluguVoiceMode) {
+            label = (teluguTranslator != null && teluguTranslator.isMlModelReady())
+                ? "తెలుగు Voice READY (te-IN)"
+                : "తెలుగు Voice ON (Offline+ML)";
+        } else {
+            label = "English Voice (en-IN)";
+        }
         notifyState(continuousActive, label, STATUS_INFO);
         if (continuousActive) {
             teardownRecognizer();
-            scheduleRestart(200);
+            scheduleRestart(180);
         }
     }
 
@@ -242,10 +249,14 @@ public final class BFVoiceController {
                     if (!continuousActive) return;
                     sessionListening = true;
                     consecutiveHardErrors = 0;
-                    notifyState(true, "Listening...", STATUS_INFO);
+                    handler.removeCallbacks(listenWatchdog);
+                    handler.postDelayed(listenWatchdog, LISTEN_WATCHDOG_MS);
+                    notifyState(true, teluguVoiceMode ? "Listening (తె)..." : "Listening...", STATUS_INFO);
                 }
                 @Override public void onBeginningOfSpeech() {
                     if (!continuousActive) return;
+                    handler.removeCallbacks(listenWatchdog);
+                    handler.postDelayed(listenWatchdog, LISTEN_WATCHDOG_MS);
                     notifyState(true, "Hearing...", STATUS_INFO);
                 }
                 @Override public void onRmsChanged(float rmsdB) {}
@@ -259,26 +270,32 @@ public final class BFVoiceController {
                     }
                     if (!continuousActive) return;
 
-                    if (error == SpeechRecognizer.ERROR_NO_MATCH ||
-                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                        consecutiveHardErrors = 0;
+                    if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                        continuousActive = false;
+                        notifyState(false, "Allow Mic permission", STATUS_ERR);
+                        return;
+                    }
+
+                    // If te-IN language pack is unavailable on device, smoothly keep listening in en-IN (Tenglish works!)
+                    if ((error == 12 || error == 13) && teluguVoiceMode) {
+                        teluguVoiceMode = false;
+                        notifyState(true, "te-IN missing: using Tenglish (en-IN)", STATUS_INFO);
                         scheduleRestart(350);
                         return;
                     }
 
-                    consecutiveHardErrors++;
-                    if (consecutiveHardErrors <= 5 &&
-                        (error == 11 || error == SpeechRecognizer.ERROR_CLIENT ||
-                         error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
-                         error == SpeechRecognizer.ERROR_SERVER)) {
-                        Log.w(TAG, "Recovering from SpeechRecognizer error " + error + " (try " + consecutiveHardErrors + ")");
-                        notifyState(true, "Reconnecting mic...", STATUS_INFO);
-                        scheduleRestart(550);
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                        consecutiveHardErrors = 0;
+                        scheduleRestart(220);
                         return;
                     }
 
-                    continuousActive = false;
-                    notifyState(false, errorLabel(error), STATUS_ERR);
+                    // Keep continuous MIC alive until user taps STOP (with gentle backoff on repeated errors)
+                    consecutiveHardErrors++;
+                    long backoffMs = Math.min(1800L, 350L + (consecutiveHardErrors * 200L));
+                    Log.w(TAG, "Auto-recovering SpeechRecognizer error " + error + " in " + backoffMs + "ms");
+                    scheduleRestart(backoffMs);
                 }
                 @Override public void onResults(Bundle results) {
                     teardownRecognizer();
@@ -292,11 +309,13 @@ public final class BFVoiceController {
                         handleSpokenResult(spoken.trim());
                     }
                     if (continuousActive) {
-                        scheduleRestart(speakEnabled ? 1100 : 420);
+                        scheduleRestart(speakEnabled ? 900 : 240);
                     }
                 }
                 @Override public void onPartialResults(Bundle partialResults) {
                     if (!continuousActive || partialResults == null) return;
+                    handler.removeCallbacks(listenWatchdog);
+                    handler.postDelayed(listenWatchdog, LISTEN_WATCHDOG_MS);
                     ArrayList<String> partial = partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                     if (partial != null && !partial.isEmpty()) {
                         String text = partial.get(0);
@@ -317,9 +336,12 @@ public final class BFVoiceController {
             if (teluguVoiceMode) {
                 intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "te-IN");
                 intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "te-IN");
+            } else {
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN");
             }
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L);
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3500L);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15000L);
 
             sessionListening = true;
             recognizer.startListening(intent);
@@ -620,8 +642,11 @@ public final class BFVoiceController {
                     return;
                 }
                 BFBlenderBridge.clearStatus();
-                BFKeyInjector.executeTransform(key, axis, val);
                 String ackMsg = label + (axis.isEmpty() ? "" : " " + axis) + " " + numStr;
+                if (stepStore != null) {
+                    stepStore.insertStep("voice", "", ackMsg, "OK");
+                }
+                BFKeyInjector.executeTransform(key, axis, val);
                 ack(ackMsg, speakAck);
                 return;
             } catch (NumberFormatException ignored) {
@@ -661,6 +686,11 @@ public final class BFVoiceController {
              .replaceAll("\\bcontrol be\\b", "control b")
              .replaceAll("\\badd cute\\b", "add cube")
              .replaceAll("\\badd tube\\b", "add cube")
+             .replaceAll("\\b(?:high court|eco|icon|i go|micro|eye)\\s*sphere\\b", "icosphere")
+             .replaceAll("\\b(?:you v|uv|movie)\\s*(?:sphere|spear)\\b", "uv sphere")
+             .replaceAll("\\bspear\\b", "sphere")
+             .replaceAll("\\badd corn\\b", "add cone")
+             .replaceAll("\\badd calendar\\b", "add cylinder")
              .replaceAll("\\bloop card\\b", "loop cut")
              .replaceAll("\\bloop cart\\b", "loop cut")
              .replaceAll("\\bsub divide\\b", "subdivide")
