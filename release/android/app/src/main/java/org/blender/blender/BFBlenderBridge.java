@@ -403,4 +403,97 @@ public final class BFBlenderBridge {
             }
         }
     }
+
+    public static boolean sendIsolateObject(String objName) {
+        if (objName == null || objName.trim().isEmpty()) return false;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "isolate_obj");
+            obj.put("obj_name", objName.trim());
+            return enqueue(obj);
+        } catch (Throwable t) {
+            Log.e(TAG, "sendIsolateObject failed", t);
+            return false;
+        }
+    }
+
+    public static boolean sendUnisolateAll() {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "unisolate_all");
+            return enqueue(obj);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static boolean sendResizePart(String objName, double wMm, double dMm, double hMm) {
+        if (objName == null || objName.trim().isEmpty()) return false;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "resize_part");
+            obj.put("obj_name", objName.trim());
+            obj.put("w_mm", wMm);
+            obj.put("d_mm", dMm);
+            obj.put("h_mm", hMm);
+            return enqueue(obj);
+        } catch (Throwable t) {
+            Log.e(TAG, "sendResizePart failed", t);
+            return false;
+        }
+    }
+
+    public static boolean sendWalkVec(float mx, float my, float mz, float yaw) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "walk_vec");
+            obj.put("mx", Math.round(mx * 1000.0) / 1000.0);
+            obj.put("my", Math.round(my * 1000.0) / 1000.0);
+            obj.put("mz", Math.round(mz * 1000.0) / 1000.0);
+            obj.put("yaw", Math.round(yaw * 1000.0) / 1000.0);
+            return enqueue(obj);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static boolean sendBuildControl(String action, double speed) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "build_ctrl");
+            obj.put("action", action != null ? action : "stop");
+            obj.put("speed", speed);
+            return enqueue(obj);
+        } catch (Throwable t) {
+            Log.e(TAG, "sendBuildControl failed", t);
+            return false;
+        }
+    }
+
+    public static String consumeBuildHudJson() {
+        if (cacheDir == null) return null;
+        synchronized (LOCK) {
+            File f = new File(cacheDir, "bf_build_hud.json");
+            if (!f.isFile() || f.length() == 0) return null;
+            File proc = new File(cacheDir, "bf_build_hud.proc");
+            if (!f.renameTo(proc)) return null;
+            StringBuilder sb = new StringBuilder();
+            BufferedReader br = null;
+            try {
+                br = new BufferedReader(new InputStreamReader(new FileInputStream(proc), StandardCharsets.UTF_8));
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line);
+                }
+                return sb.toString();
+            } catch (Throwable ignoredRead) {
+                return null;
+            } finally {
+                if (br != null) {
+                    try { br.close(); } catch (Throwable ignoredClose) {}
+                }
+                try { proc.delete(); } catch (Throwable ignoredDel) {}
+            }
+        }
+    }
 }
