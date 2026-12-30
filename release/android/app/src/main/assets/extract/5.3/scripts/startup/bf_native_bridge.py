@@ -3271,20 +3271,31 @@ def _v22_exec_full_blender_domains(ctx, area, q_clean):
 
 
 # ==============================================================================
-# V23 STAGE 1 ENGINEERING & INSPECTION ENGINE:
-#   Exploded View • Non-Destructive Section Cut • Parts & Measurements JSON
-#   Build Step Player • Floor Plan View • Touch Walk Navigation • STL 3D Export
-#   Smart Camera Look-At-Center • Multi-Branch Procedural Tree • Reset All Views
+# V24 NATIVE-SYNCED ENGINEERING & INSPECTION ENGINE:
+#   - Smart Hero Bounds (skips 2D flat Floor/Ground planes so Explode, Section Cut,
+#     Floor Plan, and Camera Frame focus cleanly on real 3D assemblies!)
+#   - Native Blender BUILD Modifier Drafting-Board Step Player (speed 0.25x..3x,
+#     Pause/Resume, Prev/Next, Live Dimensions & Elapsed Timer HUD!)
+#   - Native Parts Inspector (Highlight vs Isolate + Live obj.dimensions Resize!)
+#   - Continuous Analog Walk Vector driving native region_3d.view_location/rotation!
+#   - Fixed Multi-Branch Procedural Tree (local child origin + organic foliage!)
+#   - Smart Camera Look-At-Center + Auto Camera View Switch!
+#   - Full Reset All Modes (auto-exits Blender native Local View / Isolate!)
 # ==============================================================================
 _V23_EXPLODE_ORIG = {}
 _V23_SECTION_STATE = {"axis": "", "flip": False}
+_V24_ISOLATE_HIDDEN = []
 _V23_BUILD_PLAYER = {
     "active": False,
+    "paused": False,
     "names": [],
     "index": 0,
-    "chunk": 1,
+    "speed": 1.0,
+    "frames_per_part": 16,
+    "orig_frame": 1,
+    "cur_frame": 1.0,
+    "t0": 0.0,
 }
-_V23_WALK_PREV_PERSP = None
 
 
 def _v23_scene_meshes():
@@ -3294,8 +3305,37 @@ def _v23_scene_meshes():
     ]
 
 
+def _v24_is_ground_plane(obj):
+    if obj is None or obj.type != "MESH":
+        return False
+    low = obj.name.lower()
+    try:
+        dz = abs(float(obj.dimensions.z))
+        dx = abs(float(obj.dimensions.x))
+        dy = abs(float(obj.dimensions.y))
+    except Exception:
+        return False
+    if dz < 0.015 and max(dx, dy) >= 2.0:
+        return True
+    if any(k in low for k in ("floor", "ground", "terrain")) and dz < 0.08 and max(dx, dy) >= 4.0:
+        return True
+    return False
+
+
+def _v24_hero_meshes(ctx=None, include_trees=True):
+    all_m = _v23_scene_meshes()
+    non_ground = [o for o in all_m if not _v24_is_ground_plane(o)]
+    if not non_ground:
+        return all_m
+    if not include_trees:
+        no_trees = [o for o in non_ground if not o.name.startswith("Tree_")]
+        if no_trees:
+            return no_trees
+    return non_ground
+
+
 def _v23_scene_bounds(objs=None):
-    target_objs = objs if objs is not None else _v23_scene_meshes()
+    target_objs = objs if objs is not None else _v24_hero_meshes()
     if not target_objs:
         return Vector((-1.0, -1.0, 0.0)), Vector((1.0, 1.0, 2.0)), Vector((0.0, 0.0, 1.0))
     mins = [1e9, 1e9, 1e9]
@@ -3317,13 +3357,15 @@ def _v23_scene_bounds(objs=None):
 
 def _v23_explode(ctx, factor=1.35):
     _v18_ensure_object_mode(ctx)
-    meshes = _v23_scene_meshes()
+    # Exclude static ground planes & parented child canopies (they move with their parent!)
+    meshes = [o for o in _v24_hero_meshes(ctx, include_trees=False) if getattr(o, "parent", None) is None]
     if len(meshes) < 2:
-        return False, "Need 2+ parts to explode"
+        meshes = [o for o in _v24_hero_meshes(ctx, include_trees=True) if getattr(o, "parent", None) is None]
+    if len(meshes) < 2:
+        return False, "Need 2+ assembly parts to explode"
     if not _V23_EXPLODE_ORIG:
         for o in meshes:
             _V23_EXPLODE_ORIG[o.name] = (float(o.location.x), float(o.location.y), float(o.location.z))
-    # Compute centroid from ORIGINAL coordinates so repeated calls never drift!
     xs, ys, zs = [], [], []
     for o in meshes:
         orig = _V23_EXPLODE_ORIG.get(o.name, (o.location.x, o.location.y, o.location.z))
@@ -3336,7 +3378,7 @@ def _v23_explode(ctx, factor=1.35):
         ox, oy, oz = _V23_EXPLODE_ORIG.get(o.name, (o.location.x, o.location.y, o.location.z))
         dx, dy, dz = ox - cx, oy - cy, oz - cz
         if abs(dx) < 1e-4 and abs(dy) < 1e-4 and abs(dz) < 1e-4:
-            dz = 0.4 * ((idx % 5) + 1)
+            dz = 0.25 * ((idx % 4) + 1)
         o.location = Vector((ox + dx * f, oy + dy * f, oz + dz * f + abs(dz) * 0.15))
     ctx.view_layer.update()
     _push_undo("Exploded View")
@@ -3384,17 +3426,17 @@ def _v23_reset_section(ctx):
 
 def _v23_apply_section(ctx, axis="X", flip=False):
     _v18_ensure_object_mode(ctx)
-    meshes = _v23_scene_meshes()
+    # Strictly section real 3D hero assembly (skip flat 2D floor planes & distant trees!)
+    meshes = _v24_hero_meshes(ctx, include_trees=False)
     if not meshes:
-        return False, "No meshes to section"
+        return False, "No 3D meshes to section"
     ax = str(axis or "X").upper()
     if ax not in ("X", "Y", "Z"):
         ax = "X"
-    # First remove old cutter & modifiers cleanly
     _v23_reset_section(ctx)
     vmin, vmax, center = _v23_scene_bounds(meshes)
     span = vmax - vmin
-    big = max(span.x, span.y, span.z, 2.0) * 2.5
+    big = max(span.x, span.y, span.z, 1.0) * 3.0
     sign = -1.0 if flip else 1.0
     box_loc = Vector((center.x, center.y, center.z))
     if ax == "X":
@@ -3402,8 +3444,7 @@ def _v23_apply_section(ctx, axis="X", flip=False):
     elif ax == "Y":
         box_loc.y = center.y + sign * (big * 0.5)
     else:
-        # Horizontal floor-plan cut at ~42% height above base so walls & rooms open cleanly!
-        cut_z = vmin.z + span.z * 0.42
+        cut_z = vmin.z + span.z * 0.52
         box_loc.z = cut_z + sign * (big * 0.5)
 
     bm = bmesh.new()
@@ -3444,8 +3485,9 @@ def _v23_apply_section(ctx, axis="X", flip=False):
 
 def _v23_export_parts_report(ctx):
     meshes = _v23_scene_meshes()
-    vmin, vmax, _ = _v23_scene_bounds(meshes)
-    span = vmax - vmin if meshes else Vector((0.0, 0.0, 0.0))
+    hero = _v24_hero_meshes(ctx, include_trees=False)
+    vmin, vmax, _ = _v23_scene_bounds(hero)
+    span = vmax - vmin if hero else Vector((0.0, 0.0, 0.0))
     parts = []
     for o in meshes:
         try:
@@ -3484,79 +3526,261 @@ def _v23_export_parts_report(ctx):
     return True, f"Parts List ({len(parts)} parts)"
 
 
-def _v23_build_player_tick():
-    if not _V23_BUILD_PLAYER["active"]:
-        return None
-    names = _V23_BUILD_PLAYER["names"]
-    idx = _V23_BUILD_PLAYER["index"]
-    chunk = max(1, int(_V23_BUILD_PLAYER["chunk"]))
-    total = len(names)
-    if idx >= total:
-        _V23_BUILD_PLAYER["active"] = False
-        _write_status(f"OK|Build Replay Done ({total} parts)")
-        return None
-    last_name = ""
-    end_idx = min(total, idx + chunk)
-    for k in range(idx, end_idx):
-        o = bpy.data.objects.get(names[k])
+def _v24_unisolate_all(ctx, area=None):
+    restored = 0
+    for name in list(_V24_ISOLATE_HIDDEN):
+        o = bpy.data.objects.get(name)
         if o is not None:
             try:
                 o.hide_viewport = False
+                restored += 1
             except Exception:
                 pass
-            last_name = o.name
-    _V23_BUILD_PLAYER["index"] = end_idx
-    if end_idx >= total:
-        _V23_BUILD_PLAYER["active"] = False
+    _V24_ISOLATE_HIDDEN.clear()
+    # Also exit native Blender Local View if currently active!
+    if area and getattr(area, "spaces", None) and area.spaces.active:
+        if getattr(area.spaces.active, "local_view", None) is not None:
+            _invoke_operator("view3d.localview", {}, prefer_exec=True)
+    ctx.view_layer.update()
+    return True, f"All Parts Shown ({restored})"
+
+
+def _v24_isolate_object(ctx, area, obj_name):
+    if not obj_name:
+        return False, "No object name"
+    _v18_clear_highlight(area)
+    _v24_unisolate_all(ctx, area)
+    _v18_ensure_object_mode(ctx)
+    target = bpy.data.objects.get(obj_name)
+    if target is None:
+        for o in bpy.data.objects:
+            if o.name.lower() == str(obj_name).lower():
+                target = o
+                break
+    if target is None:
+        return False, "Not found: " + str(obj_name)
+    for o in _v23_scene_meshes():
+        if o != target and not getattr(o, "hide_viewport", False):
+            try:
+                o.hide_viewport = True
+                _V24_ISOLATE_HIDDEN.append(o.name)
+            except Exception:
+                pass
+    try:
+        target.hide_viewport = False
+    except Exception:
+        pass
+    _v18_set_active(ctx, target, exclusive=True)
+    ctx.view_layer.update()
+    _invoke_operator("view3d.view_selected", {}, prefer_exec=True)
+    return True, "Isolated: " + target.name
+
+
+def _v24_resize_part(ctx, obj_name, w_mm, d_mm, h_mm):
+    _v18_ensure_object_mode(ctx)
+    target = bpy.data.objects.get(obj_name)
+    if target is None:
+        for o in bpy.data.objects:
+            if o.name.lower() == str(obj_name).lower():
+                target = o
+                break
+    if target is None:
+        return False, "Part not found"
+    try:
+        nw = max(0.002, float(w_mm) / 1000.0)
+        nd = max(0.002, float(d_mm) / 1000.0)
+        nh = max(0.002, float(h_mm) / 1000.0)
+        target.dimensions = (nw, nd, nh)
+        ctx.view_layer.update()
+        _push_undo(f"Resize {target.name}")
+        _v23_export_parts_report(ctx)
+        return True, f"{target.name}: {round(w_mm)}x{round(d_mm)}x{round(h_mm)}mm"
+    except Exception as exc:
+        return False, f"Resize err: {exc}"
+
+
+def _v24_emit_build_hud(active, step_idx, total, obj, speed, paused, elapsed_sec):
+    w_mm = d_mm = h_mm = 0.0
+    mat_name = "None"
+    name = ""
+    if obj is not None:
+        name = obj.name
+        try:
+            w_mm = round(abs(float(obj.dimensions.x)) * 1000.0, 1)
+            d_mm = round(abs(float(obj.dimensions.y)) * 1000.0, 1)
+            h_mm = round(abs(float(obj.dimensions.z)) * 1000.0, 1)
+        except Exception:
+            pass
+        try:
+            if hasattr(obj.data, "materials") and len(obj.data.materials) > 0 and obj.data.materials[0] is not None:
+                mat_name = obj.data.materials[0].name.replace("BF_PBR_", "").replace("BF_", "")
+        except Exception:
+            pass
+    sec_i = max(0, int(elapsed_sec))
+    payload = {
+        "active": bool(active),
+        "step": int(step_idx),
+        "total": int(total),
+        "name": name,
+        "w_mm": w_mm,
+        "d_mm": d_mm,
+        "h_mm": h_mm,
+        "material": mat_name,
+        "speed": float(speed),
+        "paused": bool(paused),
+        "elapsed": f"{sec_i // 60:02d}:{sec_i % 60:02d}",
+    }
+    try:
+        with open(_tmp_file("bf_build_hud.json"), "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _v23_build_player_tick():
+    bp = _V23_BUILD_PLAYER
+    if not bp["active"]:
+        return None
+    names = bp["names"]
+    total = len(names)
+    if total == 0:
+        bp["active"] = False
+        return None
+    if bp["paused"]:
+        return 0.12
+
+    fpp = bp["frames_per_part"]
+    max_frame = float(total * fpp + 2)
+    step_advance = max(0.5, 2.0 * float(bp["speed"]))
+    bp["cur_frame"] = min(max_frame, float(bp["cur_frame"]) + step_advance)
+    f_int = int(round(bp["cur_frame"]))
+    try:
+        bpy.context.scene.frame_set(f_int)
+    except Exception:
+        pass
+
+    cur_idx = min(total, max(1, (f_int - 1) // fpp + 1))
+    bp["index"] = cur_idx
+    cur_obj = bpy.data.objects.get(names[cur_idx - 1])
+    elapsed = max(0.0, time.monotonic() - bp["t0"])
+
+    if bp["cur_frame"] >= max_frame:
+        _v23_stop_build_player(bpy.context)
+        _v24_emit_build_hud(False, total, total, cur_obj, bp["speed"], False, elapsed)
         _write_status(f"OK|Build Replay Done ({total} parts)")
         return None
-    _write_status(f"PROG|Build Step {end_idx}/{total}: {last_name}")
-    return 0.28
+
+    _v24_emit_build_hud(True, cur_idx, total, cur_obj, bp["speed"], False, elapsed)
+    return 0.08
 
 
 def _v23_start_build_player(ctx):
     _v18_ensure_object_mode(ctx)
+    _v23_stop_build_player(ctx)
     meshes = _v23_scene_meshes()
     if not meshes:
         return False, "No parts to replay"
     names = [o.name for o in meshes]
-    for o in meshes:
+    fpp = 16 if len(names) <= 40 else (8 if len(names) <= 150 else 3)
+
+    # Attach Blender's REAL native BUILD modifier so each part draws face-by-face!
+    for idx, o in enumerate(meshes):
         try:
-            o.hide_viewport = True
+            o.hide_viewport = False
+            mod = o.modifiers.new(name="BF_BuildAnim", type="BUILD")
+            mod.frame_start = float(idx * fpp + 1)
+            mod.frame_duration = float(fpp)
         except Exception:
             pass
-    _V23_BUILD_PLAYER["names"] = names
-    _V23_BUILD_PLAYER["index"] = 0
-    _V23_BUILD_PLAYER["chunk"] = max(1, len(names) // 40)
-    _V23_BUILD_PLAYER["active"] = True
+
+    orig_f = getattr(ctx.scene, "frame_current", 1)
+    try:
+        ctx.scene.frame_set(1)
+    except Exception:
+        pass
+
+    bp = _V23_BUILD_PLAYER
+    bp["names"] = names
+    bp["index"] = 1
+    bp["frames_per_part"] = fpp
+    bp["orig_frame"] = orig_f
+    bp["cur_frame"] = 1.0
+    bp["paused"] = False
+    bp["t0"] = time.monotonic()
+    bp["active"] = True
+
+    _v24_emit_build_hud(True, 1, len(names), meshes[0], bp["speed"], False, 0.0)
     try:
         if bpy.app.timers.is_registered(_v23_build_player_tick):
             bpy.app.timers.unregister(_v23_build_player_tick)
-        bpy.app.timers.register(_v23_build_player_tick, first_interval=0.22, persistent=False)
+        bpy.app.timers.register(_v23_build_player_tick, first_interval=0.10, persistent=False)
     except Exception:
-        # Fallback: reveal immediately if timer unavailable
         _v23_stop_build_player(ctx)
-        return True, f"Revealed {len(names)} parts"
-    _write_status(f"PROG|Build Step 0/{len(names)}...")
-    return True, f"Build Replay ({len(names)} parts)"
+        return True, f"Build Ready ({len(names)} parts)"
+    return True, f"Build Player ({len(names)} parts)"
 
 
 def _v23_stop_build_player(ctx):
-    _V23_BUILD_PLAYER["active"] = False
+    bp = _V23_BUILD_PLAYER
+    was_active = bp["active"]
+    bp["active"] = False
+    bp["paused"] = False
     try:
         if bpy.app.timers.is_registered(_v23_build_player_tick):
             bpy.app.timers.unregister(_v23_build_player_tick)
     except Exception:
         pass
-    shown = 0
+    cleaned = 0
     for o in _v23_scene_meshes():
+        for m in list(o.modifiers):
+            if m.name == "BF_BuildAnim":
+                o.modifiers.remove(m)
+                cleaned += 1
         try:
-            if getattr(o, "hide_viewport", False):
-                o.hide_viewport = False
-                shown += 1
+            o.hide_viewport = False
         except Exception:
             pass
-    return True, f"All Parts Visible ({shown})"
+    if was_active:
+        try:
+            ctx.scene.frame_set(bp.get("orig_frame", 1))
+        except Exception:
+            pass
+        _v24_emit_build_hud(False, len(bp["names"]), len(bp["names"]), None, bp["speed"], False, 0.0)
+    return True, f"Build Player Stopped ({cleaned})"
+
+
+def _v24_build_player_control(ctx, action, speed=None):
+    bp = _V23_BUILD_PLAYER
+    act = str(action or "").lower().strip()
+    if act == "start":
+        if speed is not None:
+            bp["speed"] = max(0.25, min(4.0, float(speed)))
+        return _v23_start_build_player(ctx)
+    if act == "stop":
+        return _v23_stop_build_player(ctx)
+    if not bp["active"]:
+        return False, "Build Player not running"
+    if act == "pause_toggle":
+        bp["paused"] = not bp["paused"]
+    elif act == "speed" and speed is not None:
+        bp["speed"] = max(0.25, min(4.0, float(speed)))
+    elif act in ("prev", "next"):
+        fpp = bp["frames_per_part"]
+        total = len(bp["names"])
+        delta = -1 if act == "prev" else 1
+        new_idx = max(1, min(total, bp["index"] + delta))
+        bp["index"] = new_idx
+        bp["cur_frame"] = float(new_idx * fpp)
+        bp["paused"] = True
+        try:
+            ctx.scene.frame_set(int(bp["cur_frame"]))
+        except Exception:
+            pass
+    names = bp["names"]
+    cur_obj = bpy.data.objects.get(names[bp["index"] - 1]) if (names and 1 <= bp["index"] <= len(names)) else None
+    elapsed = max(0.0, time.monotonic() - bp["t0"])
+    _v24_emit_build_hud(True, bp["index"], len(names), cur_obj, bp["speed"], bp["paused"], elapsed)
+    return True, f"Build {act.title()} ({bp['speed']:g}x)"
 
 
 def _v23_write_binary_stl_fallback(ctx, filepath, meshes):
@@ -3568,7 +3792,6 @@ def _v23_write_binary_stl_fallback(ctx, filepath, meshes):
     except Exception:
         deps = None
     for o in meshes:
-        eval_o = o
         mesh_data = o.data
         temp_mesh = None
         try:
@@ -3610,7 +3833,7 @@ def _v23_write_binary_stl_fallback(ctx, filepath, meshes):
                 except Exception:
                     pass
     with open(filepath, "wb") as f:
-        header = b"BlenderFactory V23 3D Print STL".ljust(80, b"\x00")[:80]
+        header = b"BlenderFactory V24 3D Print STL".ljust(80, b"\x00")[:80]
         f.write(header)
         f.write(struct.pack("<I", len(tris)))
         for n, v0, v1, v2 in tris:
@@ -3627,7 +3850,7 @@ def _v23_write_binary_stl_fallback(ctx, filepath, meshes):
 
 def _v23_export_stl(ctx):
     _v18_ensure_object_mode(ctx)
-    meshes = _v23_scene_meshes()
+    meshes = _v24_hero_meshes(ctx, include_trees=True)
     if not meshes:
         return False, "No meshes to export"
     ts = time.strftime("%Y%m%d_%H%M%S")
@@ -3640,7 +3863,6 @@ def _v23_export_stl(ctx):
         out_path = _tmp_file(fname)
         short_lbl = fname
 
-    # 1. Try Blender 5.3 native C++ wm.stl_export first
     for op_id in ("wm.stl_export", "export_mesh.stl"):
         op = _resolve_op(op_id)
         if op is not None:
@@ -3651,7 +3873,6 @@ def _v23_export_stl(ctx):
             except Exception:
                 pass
 
-    # 2. Pure-Python binary STL exporter fallback (guaranteed!)
     try:
         n_tris = _v23_write_binary_stl_fallback(ctx, out_path, meshes)
         return True, f"STL Saved: {short_lbl} ({n_tris} tris)"
@@ -3659,7 +3880,7 @@ def _v23_export_stl(ctx):
         return False, f"STL Export Err: {exc}"
 
 
-def _v23_camera_look_at(ctx, target_vec=None, auto_reposition=True):
+def _v23_camera_look_at(ctx, area=None, target_vec=None, auto_reposition=True, switch_to_cam_view=True):
     _v18_ensure_object_mode(ctx)
     cam = getattr(ctx.scene, "camera", None)
     if cam is None:
@@ -3670,20 +3891,20 @@ def _v23_camera_look_at(ctx, target_vec=None, auto_reposition=True):
     if cam is None:
         return False, "No camera available"
 
-    vmin, vmax, center = _v23_scene_bounds()
+    hero = _v24_hero_meshes(ctx, include_trees=False)
+    vmin, vmax, center = _v23_scene_bounds(hero)
     span = vmax - vmin
-    radius = max(2.0, math.sqrt(span.x * span.x + span.y * span.y + span.z * span.z) * 0.5)
+    radius = max(0.85, math.sqrt(span.x * span.x + span.y * span.y + span.z * span.z) * 0.5)
     aim = Vector(target_vec) if target_vec is not None else center
 
     if auto_reposition:
-        cam.location = Vector((aim.x + radius * 1.45, aim.y - radius * 1.55, aim.z + radius * 0.92))
+        cam.location = Vector((aim.x + radius * 1.65, aim.y - radius * 1.75, aim.z + radius * 1.05))
 
     direction = aim - cam.location
     try:
         rot_quat = direction.to_track_quat("-Z", "Y")
         cam.rotation_euler = rot_quat.to_euler()
     except Exception:
-        # Pure math fallback if mock Vector has no to_track_quat
         dx, dy, dz = float(direction.x), float(direction.y), float(direction.z)
         horiz = max(1e-5, math.hypot(dx, dy))
         yaw = math.atan2(dy, dx) - math.pi * 0.5
@@ -3695,37 +3916,36 @@ def _v23_camera_look_at(ctx, target_vec=None, auto_reposition=True):
     except Exception:
         pass
     ctx.view_layer.update()
-    return True, f"Camera Aimed ({aim.x:g}, {aim.y:g}, {aim.z:g})"
+
+    # Automatically switch 3D Viewport into real Blender Camera View so user sees the frame immediately!
+    if switch_to_cam_view and area and area.type == "VIEW_3D" and getattr(area, "spaces", None) and area.spaces.active:
+        rv3d = getattr(area.spaces.active, "region_3d", None)
+        if rv3d is not None:
+            try:
+                rv3d.view_perspective = "CAMERA"
+                area.tag_redraw()
+            except Exception:
+                pass
+    return True, f"Camera View ({aim.x:g}, {aim.y:g}, {aim.z:g})"
 
 
-def _v23_walk_step(ctx, area, action):
-    """Touch-friendly 3D viewport & camera walk navigation."""
+def _v24_walk_vec(ctx, area, mx=0.0, my=0.0, mz=0.0, yaw=0.0):
+    """Continuous smooth proportional walk vector directly driving Blender's native region_3d!"""
     rv3d = None
     if area and area.type == "VIEW_3D" and getattr(area, "spaces", None) and area.spaces.active:
         rv3d = getattr(area.spaces.active, "region_3d", None)
+    if rv3d is None:
+        return True, "Walk"
 
-    step_dist = 0.85
-    turn_rad = math.radians(15.0)
+    try:
+        if getattr(rv3d, "view_perspective", "") == "CAMERA":
+            rv3d.view_perspective = "PERSP"
+    except Exception:
+        pass
 
-    if action == "enter":
-        if rv3d is not None:
-            try:
-                rv3d.view_perspective = "PERSP"
-                vmin, vmax, center = _v23_scene_bounds()
-                rv3d.view_distance = 1.6
-                rv3d.view_location = Vector((center.x, vmin.y - 2.0, vmin.z + 1.65))
-            except Exception:
-                pass
-        return True, "Walk Mode ON"
-
-    if action == "exit":
-        _invoke_operator("view3d.view_all", {}, prefer_exec=True)
-        return True, "Walk Mode OFF"
-
-    # Compute forward/right vector from viewport quaternion or default +Y/+X
     fwd = Vector((0.0, 1.0, 0.0))
     right = Vector((1.0, 0.0, 0.0))
-    if rv3d is not None and getattr(rv3d, "view_rotation", None) is not None:
+    if getattr(rv3d, "view_rotation", None) is not None:
         try:
             q = rv3d.view_rotation
             f_raw = q @ Vector((0.0, 0.0, -1.0))
@@ -3739,44 +3959,81 @@ def _v23_walk_step(ctx, area, action):
         except Exception:
             pass
 
-    if rv3d is not None:
-        try:
-            loc = rv3d.view_location.copy()
-            if action == "forward":
-                rv3d.view_location = loc + fwd * step_dist
-            elif action == "back":
-                rv3d.view_location = loc - fwd * step_dist
-            elif action == "right":
-                rv3d.view_location = loc + right * step_dist
-            elif action == "left":
-                rv3d.view_location = loc - right * step_dist
-            elif action == "up":
-                rv3d.view_location = loc + Vector((0.0, 0.0, 0.65))
-            elif action == "down":
-                rv3d.view_location = loc - Vector((0.0, 0.0, 0.65))
-            elif action in ("turn_left", "turn_right"):
-                ang = turn_rad if action == "turn_left" else -turn_rad
-                rot_z = Euler((0.0, 0.0, ang), "XYZ").to_quaternion()
-                rv3d.view_rotation = rot_z @ rv3d.view_rotation
-            area.tag_redraw()
-            return True, f"Walk: {action.replace('_', ' ').title()}"
-        except Exception:
-            pass
+    try:
+        # Scale step cleanly to scene size so both 0.7m tables and 40m citadels feel smooth & natural!
+        vmin, vmax, _ = _v23_scene_bounds(_v24_hero_meshes(ctx, include_trees=False))
+        span = vmax - vmin
+        base_speed = max(0.06, min(0.55, max(span.x, span.y, span.z) * 0.08))
+        loc = rv3d.view_location.copy()
+        if abs(mx) > 1e-4 or abs(my) > 1e-4 or abs(mz) > 1e-4:
+            rv3d.view_location = (
+                loc
+                + right * (float(mx) * base_speed)
+                + fwd * (float(my) * base_speed)
+                + Vector((0.0, 0.0, float(mz) * base_speed * 0.75))
+            )
+        if abs(yaw) > 1e-4:
+            rot_z = Euler((0.0, 0.0, math.radians(float(yaw) * 4.5)), "XYZ").to_quaternion()
+            rv3d.view_rotation = rot_z @ rv3d.view_rotation
+        area.tag_redraw()
+    except Exception:
+        pass
+    return True, "Walk"
+
+
+def _v23_walk_step(ctx, area, action):
+    rv3d = None
+    if area and area.type == "VIEW_3D" and getattr(area, "spaces", None) and area.spaces.active:
+        rv3d = getattr(area.spaces.active, "region_3d", None)
+
+    if action == "enter":
+        if rv3d is not None:
+            try:
+                rv3d.view_perspective = "PERSP"
+                hero = _v24_hero_meshes(ctx, include_trees=False)
+                vmin, vmax, center = _v23_scene_bounds(hero)
+                span = vmax - vmin
+                rv3d.view_distance = max(0.9, min(3.5, max(span.x, span.y, span.z) * 1.4))
+                rv3d.view_location = Vector((center.x, center.y, vmin.z + max(0.25, span.z * 0.55)))
+            except Exception:
+                pass
+        return True, "Walk Mode ON"
+
+    if action == "exit":
+        _invoke_operator("view3d.view_all", {}, prefer_exec=True)
+        return True, "Walk Mode OFF"
+
+    if action == "focus":
+        _invoke_operator("view3d.view_selected", {}, prefer_exec=True)
+        return True, "Focused"
+
+    vec_map = {
+        "forward": (0.0, 1.8, 0.0, 0.0),
+        "back": (0.0, -1.8, 0.0, 0.0),
+        "right": (1.8, 0.0, 0.0, 0.0),
+        "left": (-1.8, 0.0, 0.0, 0.0),
+        "up": (0.0, 0.0, 1.5, 0.0),
+        "down": (0.0, 0.0, -1.5, 0.0),
+        "turn_left": (0.0, 0.0, 0.0, 3.0),
+        "turn_right": (0.0, 0.0, 0.0, -3.0),
+    }
+    if action in vec_map:
+        mx, my, mz, yaw = vec_map[action]
+        _v24_walk_vec(ctx, area, mx, my, mz, yaw)
     return True, f"Walk: {action.replace('_', ' ').title()}"
 
 
 def _v23_create_realistic_tree(ctx, cmd_low):
-    """Creates a realistic multi-branch procedural tree grounded cleanly at Z=0 (no underside poke-through!)."""
+    """Creates an organic multi-branch tree with properly parented local-origin displaced foliage (ZERO floating offset!)."""
     _v18_ensure_object_mode(ctx)
     height = max(1.8, min(18.0, _v18_parse_float(cmd_low, "height", _v18_parse_float(cmd_low, "size", 4.6))))
     loc = _v18_parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 0.0)
     is_pine = "pine" in cmd_low or "cypress" in cmd_low
 
-    # 1. Build tapered trunk + organic primary branches in one clean bmesh
     bm_wood = bmesh.new()
-    trunk_h = height * (0.34 if is_pine else 0.52)
+    trunk_h = height * (0.34 if is_pine else 0.50)
     r_base = height * 0.055
-    r_top = r_base * 0.52
+    r_top = r_base * 0.48
 
     def _add_tapered_limb(bm, p0, p1, r0, r1, segs=8):
         dv = p1 - p0
@@ -3785,7 +4042,6 @@ def _v23_create_realistic_tree(ctx, cmd_low):
             return
         uz = Vector((dv.x / ln, dv.y / ln, dv.z / ln))
         ref = Vector((1.0, 0.0, 0.0)) if abs(uz.z) > 0.9 else Vector((0.0, 0.0, 1.0))
-        # Manual cross products so it works on both real mathutils and lightweight mocks
         ux = Vector((uz.y * ref.z - uz.z * ref.y, uz.z * ref.x - uz.x * ref.z, uz.x * ref.y - uz.y * ref.x))
         ux_l = max(1e-6, math.sqrt(ux.x * ux.x + ux.y * ux.y + ux.z * ux.z))
         ux = Vector((ux.x / ux_l, ux.y / ux_l, ux.z / ux_l))
@@ -3807,16 +4063,16 @@ def _v23_create_realistic_tree(ctx, cmd_low):
 
     canopy_centers = []
     if is_pine:
-        for tier in range(4):
-            tz = trunk_h * 0.72 + tier * (height * 0.19)
-            rad = height * (0.30 - tier * 0.055)
-            canopy_centers.append((0.0, 0.0, tz, max(0.35, rad)))
+        for tier in range(5):
+            tz = trunk_h * 0.72 + tier * (height * 0.15)
+            rad = height * (0.28 - tier * 0.045)
+            canopy_centers.append((0.0, 0.0, tz, max(0.28, rad)))
     else:
-        n_branches = 5
+        n_branches = 6
         for b in range(n_branches):
-            ang = math.radians(b * (360.0 / n_branches) + 18.0)
-            b_start_z = trunk_h * (0.68 + 0.07 * (b % 3))
-            b_len = height * (0.28 + 0.05 * (b % 2))
+            ang = math.radians(b * (360.0 / n_branches) + 14.0)
+            b_start_z = trunk_h * (0.62 + 0.07 * (b % 3))
+            b_len = height * (0.26 + 0.04 * (b % 2))
             bx = math.cos(ang) * b_len
             by = math.sin(ang) * b_len
             bz = b_start_z + b_len * 0.72
@@ -3824,32 +4080,38 @@ def _v23_create_realistic_tree(ctx, cmd_low):
                 bm_wood,
                 Vector((0.0, 0.0, b_start_z)),
                 Vector((bx, by, bz)),
-                r_top * 0.75,
-                r_top * 0.28,
+                r_top * 0.74,
+                r_top * 0.25,
                 segs=7,
             )
-            canopy_centers.append((bx, by, bz + height * 0.07, height * 0.22))
-        canopy_centers.append((0.0, 0.0, trunk_h + height * 0.30, height * 0.28))
+            # Layered organic foliage tufts clustered right on the branch tip!
+            canopy_centers.append((bx * 0.85, by * 0.85, bz + height * 0.03, height * 0.18))
+            canopy_centers.append((bx * 1.12, by * 1.12, bz + height * 0.08, height * 0.14))
+        canopy_centers.append((0.0, 0.0, trunk_h + height * 0.24, height * 0.23))
+        canopy_centers.append((0.0, 0.0, trunk_h + height * 0.36, height * 0.17))
 
     bmesh.ops.recalc_face_normals(bm_wood, faces=bm_wood.faces)
     trunk_obj = _v18_link_bm(ctx, "Tree_Trunk", bm_wood, loc=loc, smooth=True)
     _v18_apply_procedural_pbr(trunk_obj, "wood")
 
-    # 2. Build organic clustered canopy foliage (grounded cleanly above trunk!)
     bm_leaf = bmesh.new()
-    for cx, cy, cz, cr in canopy_centers:
+    for cidx, (cx, cy, cz, cr) in enumerate(canopy_centers):
         ret = bmesh.ops.create_icosphere(bm_leaf, subdivisions=2, radius=cr)
         for v in (ret.get("verts", ()) if isinstance(ret, dict) else ()):
-            v.co.x += cx
-            v.co.y += cy
-            v.co.z += cz
+            # Organic leaf-cluster irregularity (flattens slightly & adds bumpy silhouette)
+            bump = 1.0 + 0.22 * math.sin(v.co.x * 9.0 + cidx) * math.cos(v.co.y * 9.0 - cidx)
+            v.co.x = v.co.x * bump + cx
+            v.co.y = v.co.y * bump + cy
+            v.co.z = v.co.z * (bump * 0.78) + cz
     bmesh.ops.recalc_face_normals(bm_leaf, faces=bm_leaf.faces)
-    leaf_obj = _v18_link_bm(ctx, "Tree_Canopy", bm_leaf, loc=loc, smooth=True)
+    # CRITICAL FIX: Spawn canopy at LOCAL (0, 0, 0) when parenting to trunk_obj so there is ZERO double-offset!
+    leaf_obj = _v18_link_bm(ctx, "Tree_Canopy", bm_leaf, loc=(0.0, 0.0, 0.0), smooth=True)
     _v18_apply_procedural_pbr(leaf_obj, "grass")
     try:
         leaf_obj.parent = trunk_obj
+        leaf_obj.location = Vector((0.0, 0.0, 0.0))
     except Exception:
-        pass
+        leaf_obj.location = Vector(loc)
     _v18_set_active(ctx, trunk_obj, exclusive=True)
     _push_undo("Add Tree")
     return True, f"Added {trunk_obj.name} ({height:g}m)"
@@ -3886,23 +4148,41 @@ def _v23_exec_engineering_modes(ctx, area, q_clean):
     if q_clean in ("parts list", "parts report", "show parts", "measurements", "part sizes"):
         return _v23_export_parts_report(ctx)
 
-    # 5. Build Step Player
+    # 5. Native BUILD Modifier Step Player
     if q_clean in ("play build", "build player", "step player", "replay build", "build it"):
         return _v23_start_build_player(ctx)
     if q_clean in ("stop build", "show all parts", "unhide all", "reset build player"):
+        _v24_unisolate_all(ctx, area)
         return _v23_stop_build_player(ctx)
+    if q_clean in ("pause build", "resume build"):
+        return _v24_build_player_control(ctx, "pause_toggle")
+    if q_clean in ("next build step", "build next"):
+        return _v24_build_player_control(ctx, "next")
+    if q_clean in ("prev build step", "previous build step", "build prev"):
+        return _v24_build_player_control(ctx, "prev")
+    m_bsp = re.match(r"^build speed\s+(\d+(?:\.\d+)?)$", q_clean)
+    if m_bsp:
+        return _v24_build_player_control(ctx, "speed", float(m_bsp.group(1)))
 
-    # 6. Floor Plan View (Top View + Horizontal Z Section Cut)
+    # 6. Floor Plan View (Top View + Hero Horizontal Z Section Cut + Frame Hero)
     if q_clean in ("floor plan", "floor plan view", "plan view"):
         _v23_apply_section(ctx, "Z", flip=False)
         _invoke_operator("view3d.view_axis", {"type": "TOP"}, prefer_exec=True)
-        _invoke_operator("view3d.view_all", {}, prefer_exec=True)
+        hero = _v24_hero_meshes(ctx, include_trees=False)
+        if hero:
+            for o in list(ctx.view_layer.objects):
+                try: o.select_set(o in hero)
+                except Exception: pass
+            _invoke_operator("view3d.view_selected", {}, prefer_exec=True)
+        else:
+            _invoke_operator("view3d.view_all", {}, prefer_exec=True)
         return True, "Floor Plan (Top + Z Cut)"
 
     # 7. Walk Navigation Mode
     walk_map = {
         "walk mode": "enter", "walk enter": "enter", "start walk": "enter",
         "walk exit": "exit", "exit walk": "exit", "stop walk": "exit",
+        "walk focus": "focus",
         "walk forward": "forward", "walk back": "back", "walk backward": "back",
         "walk left": "left", "walk right": "right",
         "walk up": "up", "walk down": "down",
@@ -3915,34 +4195,37 @@ def _v23_exec_engineering_modes(ctx, area, q_clean):
     if q_clean in ("export stl", "3d print", "export 3d print", "save stl"):
         return _v23_export_stl(ctx)
 
-    # 9. Smart Camera Look-At-Center / Point Camera
+    # 9. Smart Camera Look-At-Center + Auto Camera View Switch
     if q_clean in ("camera look at center", "frame camera", "aim camera", "point camera at center", "camera frame all"):
-        return _v23_camera_look_at(ctx, target_vec=None, auto_reposition=True)
+        return _v23_camera_look_at(ctx, area=area, target_vec=None, auto_reposition=True, switch_to_cam_view=True)
     m_cam_pt = re.match(r"^(?:point camera at|camera look at)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$", q_clean)
     if m_cam_pt:
         pt = (float(m_cam_pt.group(1)), float(m_cam_pt.group(2)), float(m_cam_pt.group(3)))
-        return _v23_camera_look_at(ctx, target_vec=pt, auto_reposition=False)
+        return _v23_camera_look_at(ctx, area=area, target_vec=pt, auto_reposition=False, switch_to_cam_view=True)
 
     # 10. Realistic Procedural Multi-Branch Tree
     if re.match(r"^(?:add|create|plant|make)\s+(?:a\s+)?(?:pine\s+|oak\s+|cypress\s+)?tree\b", q_clean):
         return _v23_create_realistic_tree(ctx, q_clean)
 
-    # 11. Reset All Inspection Modes in 1 Tap
+    # 11. Full Reset All Modes (including native Local View / Isolate!)
     if q_clean in ("reset views", "reset modes", "reset inspect", "reset all views"):
         _v23_stop_build_player(ctx)
+        _v24_unisolate_all(ctx, area)
         _v23_reset_explode(ctx)
         _v23_reset_section(ctx)
         _v18_clear_highlight(area)
         if area and area.spaces.active:
             try:
                 area.spaces.active.shading.show_xray = False
+                rv3d = getattr(area.spaces.active, "region_3d", None)
+                if rv3d is not None and getattr(rv3d, "view_perspective", "") == "CAMERA":
+                    rv3d.view_perspective = "PERSP"
             except Exception:
                 pass
         _invoke_operator("view3d.view_all", {}, prefer_exec=True)
         return True, "All Modes Reset"
 
     return False, ""
-
 
 def _exec_natural_operator(ctx, area, raw_query):
     raw_fixed = _v18_normalize_query(raw_query)
@@ -4182,7 +4465,19 @@ def _dispatch_command(cmd):
         _track_active_object(ctx)
         if kind == "parts_report":
             ok, label = _v23_export_parts_report(ctx)
+        elif kind == "isolate_obj":
+            ok, label = _v24_isolate_object(ctx, area, cmd.get("obj_name", ""))
+        elif kind == "unisolate_all":
+            ok, label = _v24_unisolate_all(ctx, area)
+        elif kind == "resize_part":
+            ok, label = _v24_resize_part(ctx, cmd.get("obj_name", ""), cmd.get("w_mm", 100), cmd.get("d_mm", 100), cmd.get("h_mm", 100))
+        elif kind == "walk_vec":
+            ok, label = _v24_walk_vec(ctx, area, cmd.get("mx", 0.0), cmd.get("my", 0.0), cmd.get("mz", 0.0), cmd.get("yaw", 0.0))
+            return False
+        elif kind == "build_ctrl":
+            ok, label = _v24_build_player_control(ctx, cmd.get("action", "stop"), cmd.get("speed", None))
         elif kind == "highlight_obj":
+            _v24_unisolate_all(ctx, area)
             ok, label = _v18_highlight_object(ctx, area, cmd.get("obj_name", ""))
             heavy = True
         elif kind == "clear_highlight":
