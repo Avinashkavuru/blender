@@ -118,8 +118,12 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private LinearLayout stepEditBanner;
     private TextView stepEditHeader;
     private EditText stepEditInput;
+    private TextView stepsMicBtn;
+    private ScrollView stepsScrollView;
+    private LinearLayout stepsPagerBar;
     private LinearLayout stepsListContainer;
     private TextView stepsPageLabel;
+    private long lastShowTextInputMs = 0L;
     private TextView stepsPrevBtn;
     private TextView stepsNextBtn;
     private static final int STEPS_PAGE_SIZE = 50;
@@ -444,6 +448,9 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                         if (newH != cur.height) {
                             cur.height = newH;
                             padContainer.setLayoutParams(cur);
+                            if (showingSteps) {
+                                layoutFloatingStepsAbovePad(editingStep != null);
+                            }
                         }
                         return true;
                     case MotionEvent.ACTION_UP:
@@ -1246,9 +1253,11 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         });
         TextView closePopBtn = makeBtn("×", "#334155", "#FFFFFF", 13, 16, v -> showStepsPane(false));
 
-        addFixed(titleBar, syncBtn, dp(34), dp(26), dp(4));
-        addFixed(titleBar, clrStepsBtn, dp(58), dp(26), dp(4));
-        addFixed(titleBar, closePopBtn, dp(32), dp(26), 0);
+        stepsMicBtn = makeBtn("MIC", "#1E3A5F", "#FFFFFF", 9, 12, v -> voiceController.toggleListening());
+        addFixed(titleBar, stepsMicBtn, dp(46), dp(26), dp(4));
+        addFixed(titleBar, syncBtn, dp(32), dp(26), dp(4));
+        addFixed(titleBar, clrStepsBtn, dp(54), dp(26), dp(4));
+        addFixed(titleBar, closePopBtn, dp(30), dp(26), 0);
         stepsPane.addView(titleBar, tbLp);
 
         titleBar.setOnTouchListener(new View.OnTouchListener() {
@@ -1388,20 +1397,21 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         stepsPane.addView(stepEditBanner, ebLp);
 
         // --- 4. SPACIOUS SCROLLABLE STEPS LIST ---
-        ScrollView scroll = new ScrollView(activity);
-        scroll.setVerticalScrollBarEnabled(true);
-        scroll.setFocusable(false);
+        stepsScrollView = new ScrollView(activity);
+        stepsScrollView.setVerticalScrollBarEnabled(true);
+        stepsScrollView.setFocusable(false);
         stepsListContainer = new LinearLayout(activity);
         stepsListContainer.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(stepsListContainer, new FrameLayout.LayoutParams(
+        stepsScrollView.addView(stepsListContainer, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        stepsPane.addView(scroll, new LinearLayout.LayoutParams(
+        stepsPane.addView(stepsScrollView, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         // --- 5. PAGINATION FOOTER (Handles 2,000+ Steps Effortlessly) ---
-        LinearLayout pagerBar = new LinearLayout(activity);
-        pagerBar.setOrientation(LinearLayout.HORIZONTAL);
-        pagerBar.setGravity(Gravity.CENTER_VERTICAL);
+        stepsPagerBar = new LinearLayout(activity);
+        stepsPagerBar.setOrientation(LinearLayout.HORIZONTAL);
+        stepsPagerBar.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout pagerBar = stepsPagerBar;
         LinearLayout.LayoutParams pgLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(28));
         pgLp.topMargin = dp(5);
@@ -1452,13 +1462,50 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         showStepsPane(!showingSteps);
     }
 
+    private void layoutFloatingStepsAbovePad(boolean compactForEditing) {
+        if (stepsPane == null) return;
+        RelativeLayout.LayoutParams lp = (RelativeLayout.LayoutParams) stepsPane.getLayoutParams();
+        if (lp == null) return;
+
+        // Show compact Edit-only card when actively editing so 3D viewport + keyboard MIC bar stay 100% unobstructed!
+        if (stepsScrollView != null) {
+            stepsScrollView.setVisibility(compactForEditing ? View.GONE : View.VISIBLE);
+        }
+        if (stepsPagerBar != null) {
+            stepsPagerBar.setVisibility(compactForEditing ? View.GONE : View.VISIBLE);
+        }
+
+        int padH = 0;
+        if (padVisible && padContainer != null && !dockedAtTop) {
+            ViewGroup.LayoutParams plp = padContainer.getLayoutParams();
+            padH = (plp != null && plp.height > 0) ? plp.height : dp(220);
+        }
+
+        if (compactForEditing) {
+            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            lp.topMargin = dp(6);
+        } else if (padVisible && !dockedAtTop) {
+            // Strictly fit ABOVE padContainer with an 8dp gap so MIC, EN/తె, CLIP, STEPS, ▼ are NEVER covered!
+            int availH = Math.max(dp(116), screenH - padH - dp(14));
+            lp.height = availH;
+            lp.topMargin = dp(4);
+        } else {
+            int fullH = Math.max(dp(210), Math.min(Math.round(screenH * 0.64f), dp(340)));
+            lp.height = fullH;
+            int savedY = prefs.getInt(KEY_STEPS_Y, dp(26));
+            lp.topMargin = Math.max(dp(4), Math.min(savedY, screenH - fullH - dp(4)));
+        }
+        stepsPane.setLayoutParams(lp);
+        stepsPane.bringToFront();
+    }
+
     private void showStepsPane(boolean show) {
         showingSteps = show;
         if (show) {
             pollStepAcksAndStatus();
             if (stepsPane != null) {
                 stepsPane.setVisibility(View.VISIBLE);
-                stepsPane.bringToFront();
+                layoutFloatingStepsAbovePad(editingStep != null);
             }
             if (stepsToggleBtn != null) {
                 stepsToggleBtn.setBackground(roundedBg("#2563EB", 7, "#93C5FD"));
@@ -1489,20 +1536,11 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         if (step.objName != null && !step.objName.trim().isEmpty()) {
             BFBlenderBridge.sendHighlightObject(step.objName);
         }
-        // Automatically open our ML Kit keyboard underneath ready to edit this step!
         if (!padVisible) {
             setPadVisible(true);
         }
         targetOverlayInput(stepEditInput, "#" + step.stepNum + " " + objLbl, 2, true);
-        if (stepsPane != null) {
-            // Move floating popup slightly up so keyboard underneath doesn't cover the Edit Box!
-            RelativeLayout.LayoutParams lp = (RelativeLayout.LayoutParams) stepsPane.getLayoutParams();
-            if (lp != null) {
-                lp.topMargin = dp(6);
-                stepsPane.setLayoutParams(lp);
-            }
-            stepsPane.bringToFront();
-        }
+        layoutFloatingStepsAbovePad(true);
     }
 
     private void cancelStepEdit() {
@@ -1512,6 +1550,9 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         }
         if (stepEditBanner != null) {
             stepEditBanner.setVisibility(View.GONE);
+        }
+        if (showingSteps) {
+            layoutFloatingStepsAbovePad(false);
         }
         BFBlenderBridge.sendClearHighlight();
     }
@@ -1541,6 +1582,9 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             stepEditBanner.setVisibility(View.GONE);
         }
         setTextInputMode(false, false);
+        if (showingSteps) {
+            layoutFloatingStepsAbovePad(false);
+        }
         refreshStepsList();
     }
 
@@ -1845,6 +1889,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
     @Override
     public boolean onShowTextInput() {
+        lastShowTextInputMs = System.currentTimeMillis();
         handler.post(() -> {
             if (!padVisible) {
                 autoOpenedForTextInput = true;
@@ -1861,7 +1906,16 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
     @Override
     public void onHideTextInput() {
+        final long hideTs = System.currentTimeMillis();
         handler.post(() -> {
+            // Ignore stray rapid hide events right after tapping Preferences Search
+            if ((hideTs - lastShowTextInputMs) < 450L) {
+                return;
+            }
+            // Keep TXT mode & keyboard open smoothly while inside Preferences/File Browser!
+            if (BFBlenderBridge.isTextUiActive()) {
+                return;
+            }
             currentWordBuffer = "";
             lastCommittedChunk = "";
             lastCommittedChunkLen = 0;
@@ -2210,6 +2264,9 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 setTextInputMode(false, false);
             }
         }
+        if (showingSteps) {
+            layoutFloatingStepsAbovePad(editingStep != null);
+        }
         if (!visible && enforceFullscreen != null) {
             handler.postDelayed(enforceFullscreen, 120);
         }
@@ -2286,6 +2343,13 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 padMicBtn.setText(active ? "STOP" : "MIC");
                 padMicBtn.setBackground(roundedBg(
                     active ? "#0284C7" : "#233042",
+                    7,
+                    active ? "#7DD3FC" : "#475569"));
+            }
+            if (stepsMicBtn != null) {
+                stepsMicBtn.setText(active ? "STOP" : "MIC");
+                stepsMicBtn.setBackground(roundedBg(
+                    active ? "#0284C7" : "#1E3A5F",
                     7,
                     active ? "#7DD3FC" : "#475569"));
             }
