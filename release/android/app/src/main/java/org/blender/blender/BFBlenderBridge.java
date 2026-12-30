@@ -365,4 +365,42 @@ public final class BFBlenderBridge {
         }
         return out;
     }
+
+    public static boolean sendRequestPartsReport() {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "parts_report");
+            return enqueue(obj);
+        } catch (Throwable t) {
+            Log.e(TAG, "sendRequestPartsReport failed", t);
+            return false;
+        }
+    }
+
+    public static String consumePartsReportJson() {
+        if (cacheDir == null) return null;
+        synchronized (LOCK) {
+            File f = new File(cacheDir, "bf_parts_report.json");
+            if (!f.isFile() || f.length() == 0) return null;
+            File proc = new File(cacheDir, "bf_parts_report.proc");
+            if (!f.renameTo(proc)) return null;
+            StringBuilder sb = new StringBuilder();
+            BufferedReader br = null;
+            try {
+                br = new BufferedReader(new InputStreamReader(new FileInputStream(proc), StandardCharsets.UTF_8));
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line);
+                }
+                return sb.toString();
+            } catch (Throwable ignoredRead) {
+                return null;
+            } finally {
+                if (br != null) {
+                    try { br.close(); } catch (Throwable ignoredClose) {}
+                }
+                try { proc.delete(); } catch (Throwable ignoredDel) {}
+            }
+        }
+    }
 }
