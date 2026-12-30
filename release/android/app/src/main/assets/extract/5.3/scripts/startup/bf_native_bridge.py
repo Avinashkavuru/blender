@@ -2443,6 +2443,16 @@ def _v18_exec_extensions(ctx, area, raw_norm):
     cmd_low = raw_norm.lower().strip()
     obj = ctx.active_object
 
+    # 0. Direct Zoom Out / Zoom In synonyms from ML Kit translation
+    if cmd_low in ("decrease zoom", "reduce zoom", "zoom down", "zoom less"):
+        ok, _ = _invoke_operator("view3d.zoom", {"delta": -4})
+        if ok:
+            return True, "Zoom Out"
+    if cmd_low in ("increase zoom", "zoom up", "zoom more"):
+        ok, _ = _invoke_operator("view3d.zoom", {"delta": 4})
+        if ok:
+            return True, "Zoom In"
+
     # 1. Clear Scene
     if cmd_low in ("clear scene", "delete all", "reset scene", "new scene"):
         _v18_clear_highlight(area)
