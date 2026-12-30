@@ -2,7 +2,10 @@ package org.blender.blender;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
+import android.media.AudioManager;
+import android.media.ToneGenerator;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -58,6 +61,11 @@ public final class BFVoiceController {
     private boolean teluguVoiceMode = false;
     private final BFTeluguTranslator teluguTranslator;
     private final BFStepStore stepStore;
+    private final AudioManager audioManager;
+    private boolean mutedNotifForRestart = false;
+    private boolean mutedSystemForRestart = false;
+    private boolean mutedMusicForRestart = false;
+    private final Runnable unmuteAfterRestartTask = this::restoreRestartMute;
 
     private static final Pattern AXIS_PAT =
         Pattern.compile("\\b(?:(x|ex|eggs)|(y|why)|(z|zed|zee))(?=[\\s\\d.+-]|$)");
@@ -77,6 +85,7 @@ public final class BFVoiceController {
         this.listener = listener;
         this.teluguTranslator = new BFTeluguTranslator();
         this.stepStore = BFStepStore.getInstance(activity);
+        this.audioManager = (AudioManager) activity.getSystemService(Context.AUDIO_SERVICE);
         initTts();
     }
 
@@ -86,19 +95,79 @@ public final class BFVoiceController {
 
     public void toggleVoiceLanguage() {
         teluguVoiceMode = !teluguVoiceMode;
-        String label;
         if (teluguVoiceMode) {
-            label = (teluguTranslator != null && teluguTranslator.isMlModelReady())
-                ? "తెలుగు Voice READY (te-IN)"
-                : "తెలుగు Voice ON (Offline+ML)";
+            notifyState(continuousActive, "తెలుగు (ML Kit)...", STATUS_INFO);
+            if (teluguTranslator != null) {
+                teluguTranslator.ensureModelDownloaded((msg, ready) ->
+                    handler.post(() -> notifyState(continuousActive, msg, ready ? STATUS_OK : STATUS_INFO))
+                );
+            }
         } else {
-            label = "English Voice (en-IN)";
+            notifyState(continuousActive, "English Voice (en-IN)", STATUS_INFO);
         }
-        notifyState(continuousActive, label, STATUS_INFO);
         if (continuousActive) {
             teardownRecognizer();
             scheduleRestart(180);
         }
+    }
+
+    private void playSoftCue(boolean startOn) {
+        try {
+            final ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_MUSIC, 42);
+            tg.startTone(startOn ? ToneGenerator.TONE_PROP_ACK : ToneGenerator.TONE_PROP_NACK, 70);
+            handler.postDelayed(() -> {
+                try { tg.release(); } catch (Throwable ignored) {}
+            }, 140L);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void muteSystemRestartBeep() {
+        if (audioManager == null) return;
+        handler.removeCallbacks(unmuteAfterRestartTask);
+        try {
+            if (!mutedNotifForRestart && !audioManager.isStreamMute(AudioManager.STREAM_NOTIFICATION)) {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0);
+                mutedNotifForRestart = true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (!mutedSystemForRestart && !audioManager.isStreamMute(AudioManager.STREAM_SYSTEM)) {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0);
+                mutedSystemForRestart = true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (!mutedMusicForRestart && !audioManager.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
+                mutedMusicForRestart = true;
+            }
+        } catch (Throwable ignored) {}
+        // Safety restore so device audio is NEVER left muted even if callback is skipped
+        handler.postDelayed(unmuteAfterRestartTask, 420L);
+    }
+
+    private void restoreRestartMute() {
+        handler.removeCallbacks(unmuteAfterRestartTask);
+        if (audioManager == null) return;
+        try {
+            if (mutedNotifForRestart) {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0);
+                mutedNotifForRestart = false;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (mutedSystemForRestart) {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0);
+                mutedSystemForRestart = false;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (mutedMusicForRestart) {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+                mutedMusicForRestart = false;
+            }
+        } catch (Throwable ignored) {}
     }
 
     public BFTeluguTranslator getTranslator() {
@@ -182,8 +251,9 @@ public final class BFVoiceController {
         }
         continuousActive = true;
         consecutiveHardErrors = 0;
-        notifyState(true, "MIC ON — Speak...", STATUS_INFO);
-        scheduleRestart(120);
+        playSoftCue(true);
+        notifyState(true, teluguVoiceMode ? "MIC ON (తెలుగు)..." : "MIC ON — Speak...", STATUS_INFO);
+        scheduleRestart(180);
     }
 
     public void onPermissionResult(int requestCode, boolean granted) {
@@ -226,6 +296,7 @@ public final class BFVoiceController {
         sessionListening = false;
         handler.removeCallbacks(listenWatchdog);
         if (recognizer != null) {
+            muteSystemRestartBeep();
             try { recognizer.cancel(); } catch (Throwable ignored) {}
             try { recognizer.destroy(); } catch (Throwable ignored) {}
             recognizer = null;
@@ -246,6 +317,7 @@ public final class BFVoiceController {
             recognizer = SpeechRecognizer.createSpeechRecognizer(activity);
             recognizer.setRecognitionListener(new RecognitionListener() {
                 @Override public void onReadyForSpeech(Bundle params) {
+                    handler.postDelayed(unmuteAfterRestartTask, 120L);
                     if (!continuousActive) return;
                     sessionListening = true;
                     consecutiveHardErrors = 0;
@@ -339,10 +411,13 @@ public final class BFVoiceController {
             } else {
                 intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN");
             }
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3500L);
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L);
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15000L);
+            long completeSil = teluguVoiceMode ? 5000L : 3500L;
+            long possibleSil = teluguVoiceMode ? 4000L : 2500L;
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, completeSil);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, possibleSil);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 20000L);
 
+            muteSystemRestartBeep();
             sessionListening = true;
             recognizer.startListening(intent);
             handler.postDelayed(listenWatchdog, LISTEN_WATCHDOG_MS);
@@ -355,9 +430,14 @@ public final class BFVoiceController {
     }
 
     public void stopListening() {
+        boolean wasActive = continuousActive;
         continuousActive = false;
         handler.removeCallbacks(restartSessionTask);
         teardownRecognizer();
+        restoreRestartMute();
+        if (wasActive) {
+            playSoftCue(false);
+        }
         notifyState(false, "MIC stopped", STATUS_INFO);
     }
 
@@ -366,6 +446,7 @@ public final class BFVoiceController {
         handler.removeCallbacks(restartSessionTask);
         handler.removeCallbacks(pollBridgeStatusTask);
         teardownRecognizer();
+        restoreRestartMute();
         if (teluguTranslator != null) {
             teluguTranslator.close();
         }
