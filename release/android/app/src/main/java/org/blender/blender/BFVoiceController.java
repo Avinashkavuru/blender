@@ -359,7 +359,7 @@ public final class BFVoiceController {
                     if (error == SpeechRecognizer.ERROR_NO_MATCH ||
                         error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                         consecutiveHardErrors = 0;
-                        scheduleRestart(220);
+                        scheduleRestart(750);
                         return;
                     }
 
@@ -780,6 +780,21 @@ public final class BFVoiceController {
              .replaceAll("\\bshade menu\\b", "shading")
              .replaceAll("\\bmodifier tab\\b", "go to modifiers")
              .replaceAll("\\bmaterial tab\\b", "go to materials")
+             .replaceAll("\\buv tab\\b", "go to uv editing")
+             .replaceAll("\\banimation tab\\b", "go to animation")
+             .replaceAll("\\bshading tab\\b", "go to shading")
+             .replaceAll("\\bmodelling\\b", "modeling")
+             .replaceAll("\\binsert key frame\\b", "insert keyframe")
+             .replaceAll("\\badd key frame\\b", "add keyframe")
+             .replaceAll("\\bauto wait\\b", "automatic weights")
+             .replaceAll("\\bauto weight\\b", "automatic weights")
+             .replaceAll("\\bun wrap\\b", "unwrap")
+             .replaceAll("\\bmark seem\\b", "mark seam")
+             .replaceAll("\\bclear seem\\b", "clear seam")
+             .replaceAll("\\barm chair\\b", "armature")
+             .replaceAll("\\barm mature\\b", "armature")
+             .replaceAll("\\b(?:ev|e v|easy)\\s+render\\b", "eevee render")
+             .replaceAll("^(-?\\d+(?:\\.\\d+)?)\\s+degrees?$", "rotate $1")
              .replaceAll("\\bdegrees?\\b", "");
 
         t = t.replace("minus ", "-").replace("negative ", "-");
