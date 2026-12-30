@@ -496,4 +496,80 @@ public final class BFBlenderBridge {
             }
         }
     }
+
+    public static boolean sendStressTest(double loadKg, String spot) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "stress_test");
+            obj.put("load_kg", loadKg);
+            obj.put("spot", spot != null ? spot : "center");
+            return enqueue(obj);
+        } catch (Throwable t) {
+            Log.e(TAG, "sendStressTest failed", t);
+            return false;
+        }
+    }
+
+    public static boolean sendClearStress() {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "clear_stress");
+            return enqueue(obj);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static String consumeStressHudJson() {
+        if (cacheDir == null) return null;
+        synchronized (LOCK) {
+            File f = new File(cacheDir, "bf_stress_hud.json");
+            if (!f.isFile() || f.length() == 0) return null;
+            File proc = new File(cacheDir, "bf_stress_hud.proc");
+            if (!f.renameTo(proc)) return null;
+            StringBuilder sb = new StringBuilder();
+            BufferedReader br = null;
+            try {
+                br = new BufferedReader(new InputStreamReader(new FileInputStream(proc), StandardCharsets.UTF_8));
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line);
+                }
+                return sb.toString();
+            } catch (Throwable ignoredRead) {
+                return null;
+            } finally {
+                if (br != null) {
+                    try { br.close(); } catch (Throwable ignoredClose) {}
+                }
+                try { proc.delete(); } catch (Throwable ignoredDel) {}
+            }
+        }
+    }
+
+    public static boolean sendVcamControl(String action) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "vcam_ctrl");
+            obj.put("action", action != null ? action : "exit");
+            return enqueue(obj);
+        } catch (Throwable t) {
+            Log.e(TAG, "sendVcamControl failed", t);
+            return false;
+        }
+    }
+
+    public static boolean sendVcamPose(float pitchRad, float yawRad, float rollRad, boolean recording) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "vcam_pose");
+            obj.put("pitch", Math.round(pitchRad * 10000.0) / 10000.0);
+            obj.put("yaw", Math.round(yawRad * 10000.0) / 10000.0);
+            obj.put("roll", Math.round(rollRad * 10000.0) / 10000.0);
+            obj.put("rec", recording);
+            return enqueue(obj);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
 }
