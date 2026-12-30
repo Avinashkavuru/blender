@@ -86,6 +86,15 @@ public final class BFTeluguTranslator {
         BLENDER_LOANWORD_SHIELD.put("రీడూ", "redo");
         BLENDER_LOANWORD_SHIELD.put("ఎడిట్ మోడ్", "edit mode");
         BLENDER_LOANWORD_SHIELD.put("ఆబ్జెక్ట్ మోడ్", "object mode");
+        BLENDER_LOANWORD_SHIELD.put("స్కల్ప్ట్ మోడ్", "sculpt mode");
+        BLENDER_LOANWORD_SHIELD.put("పోజ్ మోడ్", "pose mode");
+        BLENDER_LOANWORD_SHIELD.put("కీఫ్రేమ్", "keyframe");
+        BLENDER_LOANWORD_SHIELD.put("ఆర్మేచర్", "armature");
+        BLENDER_LOANWORD_SHIELD.put("అన్ రాప్", "unwrap");
+        BLENDER_LOANWORD_SHIELD.put("రెండర్", "render");
+        BLENDER_LOANWORD_SHIELD.put("బెవలు", "bevel");
+        BLENDER_LOANWORD_SHIELD.put("స్క్రీల్", "scale");
+        BLENDER_LOANWORD_SHIELD.put("కేల్", "scale");
 
         // 2. Emergency offline fallback (ONLY used if ML Kit model hasn't finished downloading)
         OFFLINE_FALLBACK.put("జూమ్ తగ్గించండి", "zoom out");
