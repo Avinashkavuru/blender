@@ -128,12 +128,93 @@ _AREA_KEYMAPS = {
     "TEXT_EDITOR": ["Text", "Text Generic"],
 }
 
-_OP_MODULES = (
-    "mesh", "object", "view3d", "transform", "sculpt", "uv", "curve",
-    "armature", "pose", "node", "outliner", "file", "screen", "wm",
-    "ed", "render", "material", "anim", "paint", "grease_pencil",
-    "gpencil", "collection", "camera", "light", "image", "import_scene", "export_scene",
-)
+_SKIP_OP_MODULES = frozenset({"ui", "buttons", "preferences", "script", "wm_debug"})
+
+# Preferred Blender editor area per bpy.ops module so EVERY tab works natively!
+_MODULE_PREFERRED_AREAS = {
+    "uv": ("IMAGE_EDITOR", "VIEW_3D"),
+    "image": ("IMAGE_EDITOR", "VIEW_3D"),
+    "paint": ("VIEW_3D", "IMAGE_EDITOR"),
+    "node": ("NODE_EDITOR", "VIEW_3D"),
+    "graph": ("GRAPH_EDITOR", "DOPESHEET_EDITOR", "VIEW_3D"),
+    "action": ("DOPESHEET_EDITOR", "GRAPH_EDITOR", "VIEW_3D"),
+    "nla": ("NLA_EDITOR", "DOPESHEET_EDITOR", "VIEW_3D"),
+    "sequencer": ("SEQUENCE_EDITOR", "VIEW_3D"),
+    "clip": ("CLIP_EDITOR", "VIEW_3D"),
+    "mask": ("CLIP_EDITOR", "IMAGE_EDITOR"),
+    "outliner": ("OUTLINER", "VIEW_3D"),
+    "file": ("FILE_BROWSER", "VIEW_3D"),
+    "text": ("TEXT_EDITOR", "VIEW_3D"),
+    "console": ("CONSOLE", "VIEW_3D"),
+    "info": ("INFO", "VIEW_3D"),
+    "spreadsheet": ("SPREADSHEET", "VIEW_3D"),
+    "asset": ("FILE_BROWSER", "VIEW_3D"),
+    "mesh": ("VIEW_3D",),
+    "object": ("VIEW_3D",),
+    "armature": ("VIEW_3D",),
+    "pose": ("VIEW_3D",),
+    "sculpt": ("VIEW_3D",),
+    "sculpt_curves": ("VIEW_3D",),
+    "curve": ("VIEW_3D",),
+    "curves": ("VIEW_3D",),
+    "surface": ("VIEW_3D",),
+    "mball": ("VIEW_3D",),
+    "font": ("VIEW_3D",),
+    "lattice": ("VIEW_3D",),
+    "grease_pencil": ("VIEW_3D",),
+    "gpencil": ("VIEW_3D",),
+    "view3d": ("VIEW_3D",),
+    "transform": ("VIEW_3D", "IMAGE_EDITOR", "NODE_EDITOR", "GRAPH_EDITOR", "DOPESHEET_EDITOR"),
+    "anim": ("VIEW_3D", "DOPESHEET_EDITOR", "GRAPH_EDITOR"),
+    "marker": ("DOPESHEET_EDITOR", "GRAPH_EDITOR", "SEQUENCE_EDITOR", "VIEW_3D"),
+    "render": ("VIEW_3D", "IMAGE_EDITOR", "PROPERTIES"),
+    "scene": ("VIEW_3D", "PROPERTIES"),
+    "world": ("VIEW_3D", "NODE_EDITOR", "PROPERTIES"),
+    "material": ("VIEW_3D", "NODE_EDITOR", "PROPERTIES"),
+    "constraint": ("VIEW_3D", "PROPERTIES"),
+    "rigidbody": ("VIEW_3D", "PROPERTIES"),
+    "particle": ("VIEW_3D", "PROPERTIES"),
+    "fluid": ("VIEW_3D", "PROPERTIES"),
+    "cloth": ("VIEW_3D", "PROPERTIES"),
+    "dpaint": ("VIEW_3D", "PROPERTIES"),
+    "ptcache": ("VIEW_3D", "PROPERTIES"),
+    "camera": ("VIEW_3D", "PROPERTIES"),
+    "light": ("VIEW_3D", "PROPERTIES"),
+    "collection": ("VIEW_3D", "OUTLINER"),
+}
+
+# Modal interactive operators that produce 0 change under INVOKE_DEFAULT without mouse drag:
+# Run EXEC_DEFAULT with real non-zero defaults (or user-specified RNA params)!
+_MODAL_EXEC_DEFAULTS = {
+    "mesh.bevel": {"offset": 0.1, "segments": 2, "affect": "EDGES"},
+    "mesh.inset": {"thickness": 0.1, "depth": 0.0},
+    "mesh.subdivide": {"number_cuts": 2},
+    "mesh.solidify": {"thickness": 0.1},
+    "mesh.extrude_region_move": {"TRANSFORM_OT_translate": {"value": (0.0, 0.0, 0.5)}},
+    "mesh.vertices_smooth": {"factor": 0.5, "repeat": 2},
+    "mesh.remove_doubles": {"threshold": 0.001},
+    "mesh.poke": {},
+    "mesh.fill": {},
+    "mesh.fill_grid": {},
+    "mesh.bridge_edge_loops": {},
+    "mesh.quads_convert_to_tris": {},
+    "mesh.tris_convert_to_quads": {},
+    "mesh.normals_make_consistent": {"inside": False},
+    "mesh.flip_normals": {},
+    "mesh.mark_seam": {"clear": False},
+    "mesh.mark_sharp": {"clear": False},
+    "uv.unwrap": {"method": "ANGLE_BASED", "margin": 0.02},
+    "uv.smart_project": {"angle_limit": 1.1519, "island_margin": 0.02},
+    "uv.cube_project": {},
+    "uv.cylinder_project": {},
+    "uv.sphere_project": {},
+    "uv.pack_islands": {"margin": 0.02},
+    "uv.average_islands_scale": {},
+    "uv.reset": {},
+    "armature.extrude_move": {"TRANSFORM_OT_translate": {"value": (0.0, 0.0, 1.0)}},
+    "armature.subdivide": {"number_cuts": 2},
+    "armature.symmetrize": {},
+}
 
 _MODIFIER_MAP = {
     "bevel": "BEVEL",
@@ -388,11 +469,11 @@ def _load_custom_aliases():
     return _CUSTOM_ALIASES_CACHE or {}
 
 
-def _get_target_override():
+def _get_all_area_overrides():
     wm = getattr(bpy.context, "window_manager", None)
     if not wm:
-        return None
-    fallback = None
+        return []
+    out = []
     for win in wm.windows:
         scr = win.screen
         if not scr:
@@ -401,12 +482,36 @@ def _get_target_override():
             region = next((r for r in area.regions if r.type == "WINDOW"), None)
             if region is None:
                 continue
-            ov = {"window": win, "screen": scr, "area": area, "region": region}
-            if area.type == "VIEW_3D":
-                return ov
-            if fallback is None:
-                fallback = ov
-    return fallback
+            out.append({"window": win, "screen": scr, "area": area, "region": region})
+    return out
+
+
+def _get_overrides_for_module(mod_name):
+    all_ovs = _get_all_area_overrides()
+    if not all_ovs:
+        return []
+    prefs = _MODULE_PREFERRED_AREAS.get(mod_name, ("VIEW_3D",))
+    ordered = []
+    used = set()
+    for ptype in prefs:
+        for idx, ov in enumerate(all_ovs):
+            if idx not in used and ov["area"].type == ptype:
+                ordered.append(ov)
+                used.add(idx)
+    for idx, ov in enumerate(all_ovs):
+        if idx not in used:
+            ordered.append(ov)
+    return ordered
+
+
+def _get_target_override():
+    all_ovs = _get_all_area_overrides()
+    if not all_ovs:
+        return None
+    for ov in all_ovs:
+        if ov["area"].type == "VIEW_3D":
+            return ov
+    return all_ovs[0]
 
 
 def _track_active_object(ctx):
@@ -512,16 +617,105 @@ def _extract_kmi_props(kmi):
     return props
 
 
-def _invoke_operator(idname, props=None):
+def _ensure_edit_has_selection(ctx):
+    """If in EDIT_MESH with 0 elements selected, select all so bevel/subdivide/inset/unwrap visibly work!"""
+    if ctx.mode != "EDIT_MESH":
+        return
+    obj = getattr(ctx, "active_object", None)
+    if obj is None or obj.type != "MESH":
+        return
+    try:
+        bm = bmesh.from_edit_mesh(obj.data)
+        has_sel = any(v.select for v in bm.verts) or any(e.select for e in bm.edges) or any(f.select for f in bm.faces)
+        if not has_sel and len(bm.verts) > 0:
+            for v in bm.verts:
+                v.select = True
+            for e in bm.edges:
+                e.select = True
+            for f in bm.faces:
+                f.select = True
+            bm.select_flush(True)
+            bmesh.update_edit_mesh(obj.data)
+    except Exception:
+        pass
+
+
+def _filter_valid_op_kwargs(op, raw_kwargs):
+    """Keep ONLY parameters genuinely declared in this operator's live Blender RNA."""
+    if not raw_kwargs:
+        return {}
+    try:
+        rna = op.get_rna_type()
+        valid_ids = {p.identifier for p in rna.properties}
+        return {k: v for k, v in raw_kwargs.items() if k in valid_ids}
+    except Exception:
+        return dict(raw_kwargs)
+
+
+def _extract_dynamic_op_kwargs(op, q_clean):
+    """Dynamically bind numbers/booleans from natural speech to any real Blender operator's RNA properties."""
+    kwargs = {}
+    try:
+        rna = op.get_rna_type()
+        props = getattr(rna, "properties", ())
+    except Exception:
+        return kwargs
+
+    # Explicit named number pairs ("segments 4", "offset 0.15", "cuts 3", "thickness 0.08", "factor 0.5")
+    for m in re.finditer(r"\b([a-z][a-z_]{1,18})\s+(-?\d+(?:\.\d+)?)", q_clean):
+        key_w = m.group(1)
+        val_f = float(m.group(2))
+        alias_map = {
+            "cuts": "number_cuts", "cut": "number_cuts",
+            "amount": "offset", "width": "offset", "size": "size",
+            "depth": "depth", "thick": "thickness", "margin": "margin",
+            "angle": "angle", "steps": "steps", "count": "count",
+            "repeat": "repeat", "iterations": "repeat", "radius": "radius",
+        }
+        mapped = alias_map.get(key_w, key_w)
+        for p in props:
+            if p.identifier == "rna_type" or p.is_readonly:
+                continue
+            if p.identifier == mapped or p.identifier == key_w:
+                if p.type == "INT":
+                    kwargs[p.identifier] = int(round(val_f))
+                elif p.type == "FLOAT":
+                    kwargs[p.identifier] = val_f
+                break
+
+    # Single trailing bare number (e.g. "subdivide 3", "bevel 0.15", "inset 0.08")
+    if not kwargs:
+        m_num = re.search(r"\s+(-?\d+(?:\.\d+)?)$", q_clean)
+        if m_num:
+            val_f = float(m_num.group(1))
+            pref_order = ("number_cuts", "offset", "thickness", "factor", "distance", "threshold", "size", "radius", "steps", "repeat", "count")
+            prop_map = {p.identifier: p for p in props if p.identifier != "rna_type" and not p.is_readonly}
+            for cand in pref_order:
+                if cand in prop_map:
+                    p = prop_map[cand]
+                    if p.type == "INT":
+                        kwargs[cand] = max(1, int(round(abs(val_f))))
+                        break
+                    elif p.type == "FLOAT":
+                        kwargs[cand] = val_f
+                        break
+    return kwargs
+
+
+def _invoke_operator(idname, props=None, prefer_exec=False):
     op = _resolve_op(idname)
     if op is None:
         return False, ""
-    kwargs = dict(props or {})
-    try:
-        if not op.poll():
-            return False, ""
-    except Exception:
-        pass
+    mod_name = idname.split(".", 1)[0]
+
+    # Merge sensible EXEC_DEFAULT parameters for modal geometry operators that would otherwise do 0.0!
+    merged = {}
+    if idname in _MODAL_EXEC_DEFAULTS:
+        merged.update(_MODAL_EXEC_DEFAULTS[idname])
+        prefer_exec = True
+    if props:
+        merged.update(props)
+    kwargs = _filter_valid_op_kwargs(op, merged)
 
     label = idname.split(".", 1)[-1].replace("_", " ").title()
     try:
@@ -531,50 +725,92 @@ def _invoke_operator(idname, props=None):
     except Exception:
         pass
 
-    try:
-        res = op("INVOKE_DEFAULT", **kwargs)
-        if res != {"CANCELLED"}:
-            return True, label
-    except Exception:
-        pass
-    try:
-        res = op("EXEC_DEFAULT", **kwargs)
-        if res != {"CANCELLED"}:
-            return True, label
-    except Exception:
-        pass
+    exec_modes = ("EXEC_DEFAULT", "INVOKE_DEFAULT") if prefer_exec else ("INVOKE_DEFAULT", "EXEC_DEFAULT")
+
+    def _try_now():
+        try:
+            if not op.poll():
+                return False
+        except Exception:
+            pass
+        for em in exec_modes:
+            try:
+                res = op(em, **kwargs)
+                if res != {"CANCELLED"}:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    # 1. Try current context first
+    if _try_now():
+        return True, label
+
+    # 2. Try native area overrides for this module (IMAGE_EDITOR for UV, NODE_EDITOR for Shading, GRAPH/DOPESHEET for Anim, etc.)
+    for ov in _get_overrides_for_module(mod_name):
+        try:
+            with bpy.context.temp_override(**ov):
+                if _try_now():
+                    try:
+                        ov["area"].tag_redraw()
+                    except Exception:
+                        pass
+                    return True, label
+        except Exception:
+            pass
+
     return False, ""
 
 
 def _build_operator_index():
+    """Dynamically introspects EVERY real registered operator across ALL bpy.ops modules in Blender 5.3!"""
     global _OP_INDEX
     if _OP_INDEX is not None:
         return _OP_INDEX
     entries = []
     seen = set()
-    for mod_name in _OP_MODULES:
+    try:
+        all_modules = sorted(dir(bpy.ops))
+    except Exception:
+        all_modules = list(_MODULE_PREFERRED_AREAS.keys())
+
+    for mod_name in all_modules:
+        if mod_name.startswith("_") or mod_name in _SKIP_OP_MODULES:
+            continue
         mod = getattr(bpy.ops, mod_name, None)
         if mod is None:
             continue
-        for op_name in dir(mod):
+        try:
+            op_names = dir(mod)
+        except Exception:
+            continue
+        for op_name in op_names:
             if op_name.startswith("_"):
                 continue
             idname = f"{mod_name}.{op_name}"
             if idname in seen:
                 continue
             seen.add(idname)
+            label = op_name.replace("_", " ").strip()
+            desc = ""
             try:
                 op = getattr(mod, op_name)
                 rna = op.get_rna_type()
-                label = (getattr(rna, "name", "") or op_name.replace("_", " ")).strip()
+                if rna is not None:
+                    r_name = (getattr(rna, "name", "") or "").strip()
+                    if r_name:
+                        label = r_name
+                    desc = (getattr(rna, "description", "") or "").strip().lower()
             except Exception:
-                label = op_name.replace("_", " ").strip()
+                pass
             norm_label = re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
             norm_op = re.sub(r"[^a-z0-9]+", " ", op_name.lower()).strip()
+            mod_norm = mod_name.replace("_", " ")
+            combo = f"{mod_norm} {norm_label}".strip()
             if norm_label:
-                entries.append((norm_label, norm_op, idname, label, mod_name))
+                entries.append((norm_label, norm_op, combo, desc[:120], idname, label, mod_name))
     _OP_INDEX = entries
-    print(f"[BFBridge V16] Indexed {len(entries)} REAL Blender operators.")
+    print(f"[BFBridge V22] Dynamically indexed {len(entries)} REAL Blender 5.3 operators across ALL modules.")
     return _OP_INDEX
 
 
@@ -840,14 +1076,18 @@ def _exec_navigation_or_scene(ctx, area, q_clean):
     # 2. Switch Workspace Tabs ("Modeling", "UV Editing", "Shading", "Scripting", "Layout"...)
     ws_q = re.sub(r"^(?:go to|open|switch to|show)\s+", "", q_clean)
     ws_q = re.sub(r"\s+(?:tab|workspace|mode)$", "", ws_q).strip()
-    if ws_q in _WORKSPACE_ALIASES:
-        # Don't hijack "shading" if user meant Shading Pie; allow "shading tab" or "go to shading"
-        if ws_q != "shading" or ("tab" in q_clean or "workspace" in q_clean or "go to" in q_clean or "switch" in q_clean):
-            target_ws = _WORKSPACE_ALIASES[ws_q]
-            if target_ws in bpy.data.workspaces:
-                _push_nav("workspace", ctx.window.workspace.name)
-                ctx.window.workspace = bpy.data.workspaces[target_ws]
-                return True, f"Tab: {target_ws}"
+    target_ws = _WORKSPACE_ALIASES.get(ws_q)
+    if target_ws is None:
+        for ws in bpy.data.workspaces:
+            wname = getattr(ws, "name", str(ws))
+            if wname.lower() == ws_q:
+                target_ws = wname
+                break
+    if target_ws is not None and target_ws in bpy.data.workspaces:
+        if ws_q != "shading" or ("tab" in q_clean or "workspace" in q_clean or "go to" in q_clean or "switch" in q_clean or "open" in q_clean):
+            _push_nav("workspace", ctx.window.workspace.name)
+            ctx.window.workspace = bpy.data.workspaces[target_ws]
+            return True, f"Tab: {target_ws}"
 
     # 3. Switch Properties Tabs ("Go to modifiers", "Open materials", "Go to render", "Go to world")
     if re.match(r"^(?:go to|open|show|switch to)\s+", q_clean) or q_clean.endswith(" tab"):
@@ -1062,7 +1302,7 @@ def _exec_plain_english_shape_and_color(ctx, q_clean):
 
     # 1. Quick Materials & Colors ("color red", "make it gold", "make it glass", "wood material")
     for cname, (rgba, metallic, rough, trans) in _COLOR_PRESETS.items():
-        if re.search(rf"\b(?:color|colour|material|make it|paint|set)\s+(?:it\s+)?{cname}\b", q_clean) or q_clean == f"{cname} material":
+        if q_clean == cname or re.search(rf"\b(?:color|colour|material|make it|paint|set)\s+(?:it\s+)?{cname}\b", q_clean) or q_clean == f"{cname} material":
             if obj is not None and obj.type in ("MESH", "CURVE", "SURFACE", "FONT"):
                 mat_name = f"BF_{cname.title()}"
                 mat = bpy.data.materials.get(mat_name)
@@ -2636,6 +2876,397 @@ def _v18_exec_extensions(ctx, area, raw_norm):
     return False, ""
 
 
+
+
+# ==============================================================================
+# V22 REAL FULL-BLENDER DOMAIN ENGINE:
+#   Rigging/Armature/Pose • Animation/Timeline/Keyframes • UV Editing • Sculpting
+#   Shading/Nodes • Rendering/Cycles/EEVEE/Camera • Smart Edit/Object Geometry
+# ==============================================================================
+_SCULPT_BRUSH_ALIASES = {
+    "draw": "Draw", "clay": "Clay Strips", "clay strips": "Clay Strips",
+    "grab": "Grab", "smooth": "Smooth", "inflate": "Inflate",
+    "crease": "Crease", "pinch": "Pinch", "flatten": "Flatten",
+    "scrape": "Scrape", "snake hook": "Snake Hook", "mask": "Mask",
+    "elastic": "Elastic Deform", "blob": "Blob", "thumb": "Thumb",
+}
+
+
+def _v22_exec_full_blender_domains(ctx, area, q_clean):
+    obj = getattr(ctx, "active_object", None)
+    scene = getattr(ctx, "scene", None)
+
+    # --- A. ALL BLENDER MODES (Object, Edit, Sculpt, Pose, Weight Paint, Vertex Paint, Texture Paint) ---
+    mode_map = {
+        "sculpt mode": "SCULPT", "sculpting mode": "SCULPT",
+        "pose mode": "POSE", "posing mode": "POSE",
+        "weight paint": "WEIGHT_PAINT", "weight paint mode": "WEIGHT_PAINT",
+        "vertex paint": "VERTEX_PAINT", "vertex paint mode": "VERTEX_PAINT",
+        "texture paint": "TEXTURE_PAINT", "texture paint mode": "TEXTURE_PAINT",
+    }
+    if q_clean in mode_map:
+        target_m = mode_map[q_clean]
+        if target_m == "POSE" and (obj is None or obj.type != "ARMATURE"):
+            arm = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
+            if arm is not None:
+                _v18_set_active(ctx, arm, exclusive=True)
+                obj = arm
+        if obj is not None:
+            try:
+                _push_nav("mode", obj.mode)
+                bpy.ops.object.mode_set(mode=target_m)
+                return True, f"{target_m.replace('_', ' ').title()} Mode"
+            except Exception:
+                return False, f"Cannot enter {target_m} on {obj.type}"
+
+    # --- B. RIGGING & ARMATURE (Add Armature, Bones, Extrude Bone, Automatic Weights, IK, Rest Pose, In Front) ---
+    if q_clean in ("add armature", "add rig", "add skeleton", "add bone", "create armature", "create bone"):
+        if obj is not None and obj.type == "ARMATURE" and ctx.mode == "EDIT_ARMATURE":
+            ok, lbl = _invoke_operator("armature.bone_primitive_add", {}, prefer_exec=True)
+            if ok:
+                _push_undo("Add Bone")
+                return True, "Added Bone"
+        _v18_ensure_object_mode(ctx)
+        ok, lbl = _invoke_operator("object.armature_add", {}, prefer_exec=True)
+        if ok:
+            _track_active_object(ctx)
+            if ctx.active_object and ctx.active_object.type == "ARMATURE":
+                try:
+                    ctx.active_object.show_in_front = True
+                except Exception:
+                    pass
+            _push_undo("Add Armature")
+            return True, "Added Armature"
+
+    if q_clean in ("extrude bone", "add child bone", "extend bone"):
+        if obj is not None and obj.type == "ARMATURE":
+            try:
+                if ctx.mode != "EDIT_ARMATURE":
+                    bpy.ops.object.mode_set(mode="EDIT")
+                ok, lbl = _invoke_operator("armature.extrude_move", {"TRANSFORM_OT_translate": {"value": (0.0, 0.0, 1.0)}}, prefer_exec=True)
+                if ok:
+                    _push_undo("Extrude Bone")
+                    return True, "Extruded Bone"
+            except Exception:
+                pass
+
+    if q_clean.startswith("subdivide bone"):
+        if obj is not None and obj.type == "ARMATURE":
+            try:
+                if ctx.mode != "EDIT_ARMATURE":
+                    bpy.ops.object.mode_set(mode="EDIT")
+                cuts = _v18_parse_int(q_clean, "bone", 2)
+                m_c = re.search(r"(\d+)", q_clean)
+                if m_c:
+                    cuts = max(1, min(20, int(m_c.group(1))))
+                ok, _ = _invoke_operator("armature.subdivide", {"number_cuts": cuts}, prefer_exec=True)
+                if ok:
+                    _push_undo(f"Subdivide Bone x{cuts}")
+                    return True, f"Subdivided Bone ({cuts})"
+            except Exception:
+                pass
+
+    if any(p in q_clean for p in ("automatic weights", "auto weights", "parent with weights", "bind rig", "skin mesh")):
+        _v18_ensure_object_mode(ctx)
+        ok, _ = _invoke_operator("object.parent_set", {"type": "ARMATURE_AUTO"}, prefer_exec=True)
+        if ok:
+            _push_undo("Parent Auto Weights")
+            return True, "Parented (Auto Weights)"
+        return False, "Select Mesh then Armature"
+
+    if q_clean in ("parent empty groups", "parent with empty groups"):
+        _v18_ensure_object_mode(ctx)
+        ok, _ = _invoke_operator("object.parent_set", {"type": "ARMATURE_NAME"}, prefer_exec=True)
+        if ok:
+            _push_undo("Parent Empty Groups")
+            return True, "Parented (Empty Groups)"
+
+    if q_clean in ("clear parent", "unparent", "remove parent"):
+        _v18_ensure_object_mode(ctx)
+        ok, _ = _invoke_operator("object.parent_clear", {"type": "CLEAR_KEEP_TRANSFORM"}, prefer_exec=True)
+        if ok:
+            _push_undo("Clear Parent")
+            return True, "Cleared Parent"
+
+    if q_clean in ("bones in front", "show bones in front", "armature x ray", "xray bones"):
+        arm = obj if (obj and obj.type == "ARMATURE") else next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
+        if arm is not None:
+            arm.show_in_front = not getattr(arm, "show_in_front", False)
+            return True, f"Bones In Front: {'On' if arm.show_in_front else 'Off'}"
+
+    if q_clean in ("reset pose", "clear pose", "reset bones"):
+        if obj and obj.type == "ARMATURE":
+            try:
+                if ctx.mode != "POSE":
+                    bpy.ops.object.mode_set(mode="POSE")
+                bpy.ops.pose.select_all(action="SELECT")
+                bpy.ops.pose.transforms_clear()
+                _push_undo("Reset Pose")
+                return True, "Pose Reset"
+            except Exception:
+                pass
+
+    if q_clean in ("apply rest pose", "apply pose as rest pose", "set rest pose"):
+        if obj and obj.type == "ARMATURE":
+            try:
+                if ctx.mode != "POSE":
+                    bpy.ops.object.mode_set(mode="POSE")
+                ok, _ = _invoke_operator("pose.armature_apply", {"selected": False}, prefer_exec=True)
+                if ok:
+                    _push_undo("Apply Rest Pose")
+                    return True, "Applied Rest Pose"
+            except Exception:
+                pass
+
+    if q_clean in ("add ik", "add ik constraint", "inverse kinematics"):
+        if obj and obj.type == "ARMATURE":
+            try:
+                if ctx.mode != "POSE":
+                    bpy.ops.object.mode_set(mode="POSE")
+                ok, _ = _invoke_operator("pose.constraint_add", {"type": "IK"}, prefer_exec=True)
+                if ok:
+                    _push_undo("Add IK Constraint")
+                    return True, "Added IK Constraint"
+            except Exception:
+                pass
+
+    # --- C. ANIMATION & TIMELINE (Keyframes, Frame Navigation, FPS, Start/End, Auto-Key, Bake) ---
+    if any(p in q_clean for p in ("insert keyframe", "add keyframe", "set keyframe", "keyframe all", "keyframe location", "keyframe rotation", "keyframe scale")):
+        _ensure_selection(ctx)
+        if "location" in q_clean:
+            ktype = "Location"
+        elif "rotation" in q_clean:
+            ktype = "Rotation"
+        elif "scale" in q_clean:
+            ktype = "Scaling"
+        else:
+            ktype = "LocRotScale"
+        ok, _ = _invoke_operator("anim.keyframe_insert_by_name", {"type": ktype}, prefer_exec=True)
+        if not ok and obj is not None and scene is not None:
+            try:
+                f_cur = scene.frame_current
+                if "location" in q_clean or ktype == "LocRotScale":
+                    obj.keyframe_insert(data_path="location", frame=f_cur)
+                if "rotation" in q_clean or ktype == "LocRotScale":
+                    obj.keyframe_insert(data_path="rotation_euler", frame=f_cur)
+                if "scale" in q_clean or ktype == "LocRotScale":
+                    obj.keyframe_insert(data_path="scale", frame=f_cur)
+                ok = True
+            except Exception:
+                pass
+        if ok:
+            _push_undo(f"Keyframe {ktype}")
+            return True, f"Keyframe {ktype} @ F{scene.frame_current if scene else 1}"
+
+    if q_clean in ("delete keyframe", "remove keyframe", "clear keyframes", "clear animation"):
+        if "clear" in q_clean and obj is not None:
+            try:
+                obj.animation_data_clear()
+                _push_undo("Clear Keyframes")
+                return True, f"Cleared Animation ({obj.name})"
+            except Exception:
+                pass
+        ok, _ = _invoke_operator("anim.keyframe_delete_v3d", {}, prefer_exec=True)
+        if ok:
+            _push_undo("Delete Keyframe")
+            return True, "Deleted Keyframe"
+
+    if scene is not None:
+        m_fr = re.match(r"^(?:go to |jump to |set )?frame\s+(-?\d+)$", q_clean)
+        if m_fr:
+            fnum = int(m_fr.group(1))
+            scene.frame_set(fnum)
+            return True, f"Frame {fnum}"
+        m_ef = re.match(r"^(?:set )?end frame\s+(\d+)$", q_clean)
+        if m_ef:
+            scene.frame_end = max(1, int(m_ef.group(1)))
+            return True, f"End Frame: {scene.frame_end}"
+        m_sf = re.match(r"^(?:set )?start frame\s+(\d+)$", q_clean)
+        if m_sf:
+            scene.frame_start = int(m_sf.group(1))
+            return True, f"Start Frame: {scene.frame_start}"
+        m_fps = re.match(r"^(?:set )?(?:fps|frame rate)\s+(\d+)$", q_clean)
+        if m_fps:
+            scene.render.fps = max(1, min(240, int(m_fps.group(1))))
+            return True, f"FPS: {scene.render.fps}"
+        if q_clean in ("next frame", "step forward"):
+            scene.frame_set(scene.frame_current + 1)
+            return True, f"Frame {scene.frame_current}"
+        if q_clean in ("previous frame", "prev frame", "step back"):
+            scene.frame_set(scene.frame_current - 1)
+            return True, f"Frame {scene.frame_current}"
+        if q_clean in ("first frame", "start frame", "jump to start"):
+            scene.frame_set(scene.frame_start)
+            return True, f"Frame {scene.frame_start}"
+        if q_clean in ("last frame", "jump to end"):
+            scene.frame_set(scene.frame_end)
+            return True, f"Frame {scene.frame_end}"
+        if q_clean in ("auto key", "auto keying", "auto key on", "auto key off", "toggle auto key"):
+            ts = ctx.tool_settings
+            ts.use_keyframe_insert_auto = (False if "off" in q_clean else (True if "on" in q_clean else not ts.use_keyframe_insert_auto))
+            return True, f"Auto Key: {'On' if ts.use_keyframe_insert_auto else 'Off'}"
+
+    # --- D. UV EDITING (Auto Edit-Mode + Auto Select-All + Real UV Ops!) ---
+    if q_clean in ("unwrap", "uv unwrap", "smart uv", "smart uv project", "cube project", "cylinder project", "sphere project", "pack islands", "pack uv", "reset uv", "mark seam", "clear seam"):
+        if obj is not None and obj.type == "MESH":
+            _ensure_edit_mode(ctx)
+            if q_clean not in ("mark seam", "clear seam"):
+                _ensure_edit_has_selection(ctx)
+            uv_map = {
+                "unwrap": ("uv.unwrap", {"method": "ANGLE_BASED", "margin": 0.02}),
+                "uv unwrap": ("uv.unwrap", {"method": "ANGLE_BASED", "margin": 0.02}),
+                "smart uv": ("uv.smart_project", {"angle_limit": 1.1519, "island_margin": 0.02}),
+                "smart uv project": ("uv.smart_project", {"angle_limit": 1.1519, "island_margin": 0.02}),
+                "cube project": ("uv.cube_project", {}),
+                "cylinder project": ("uv.cylinder_project", {}),
+                "sphere project": ("uv.sphere_project", {}),
+                "pack islands": ("uv.pack_islands", {"margin": 0.02}),
+                "pack uv": ("uv.pack_islands", {"margin": 0.02}),
+                "reset uv": ("uv.reset", {}),
+                "mark seam": ("mesh.mark_seam", {"clear": False}),
+                "clear seam": ("mesh.mark_seam", {"clear": True}),
+            }
+            idn, kws = uv_map[q_clean]
+            ok, lbl = _invoke_operator(idn, kws, prefer_exec=True)
+            if ok:
+                _push_undo(lbl)
+                return True, lbl
+
+    # --- E. SCULPTING (Brushes, Voxel Remesh, Dyntopo, Symmetry) ---
+    if q_clean in ("voxel remesh", "remesh sculpt", "remesh mesh"):
+        if obj and obj.type == "MESH":
+            ok, lbl = _invoke_operator("object.voxel_remesh", {}, prefer_exec=True)
+            if ok:
+                _push_undo("Voxel Remesh")
+                return True, "Voxel Remesh"
+    if q_clean in ("dyntopo", "dynamic topology", "toggle dyntopo"):
+        if obj and obj.type == "MESH":
+            try:
+                if ctx.mode != "SCULPT":
+                    bpy.ops.object.mode_set(mode="SCULPT")
+                ok, _ = _invoke_operator("sculpt.dynamic_topology_toggle", {}, prefer_exec=True)
+                if ok:
+                    return True, "Toggled Dyntopo"
+            except Exception:
+                pass
+    m_br = re.match(r"^(?:sculpt\s+|select\s+|use\s+)?([a-z ]+?)\s+brush$", q_clean)
+    if m_br:
+        bkey = m_br.group(1).strip()
+        if bkey in _SCULPT_BRUSH_ALIASES and obj and obj.type == "MESH":
+            try:
+                if ctx.mode != "SCULPT":
+                    bpy.ops.object.mode_set(mode="SCULPT")
+                bname = _SCULPT_BRUSH_ALIASES[bkey]
+                brush = bpy.data.brushes.get(bname)
+                if brush and hasattr(ctx.tool_settings, "sculpt"):
+                    ctx.tool_settings.sculpt.brush = brush
+                    return True, f"Sculpt Brush: {bname}"
+            except Exception:
+                pass
+
+    # --- F. RENDERING, ENGINE, SAMPLES, CAMERA, RESOLUTION & COMPOSITOR ---
+    if scene is not None:
+        if any(p in q_clean for p in ("cycles", "switch to cycles", "use cycles", "cycles render")):
+            try:
+                scene.render.engine = "CYCLES"
+                return True, "Engine: Cycles"
+            except Exception:
+                pass
+        if any(p in q_clean for p in ("eevee", "switch to eevee", "use eevee", "eevee render")):
+            for eng in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
+                try:
+                    scene.render.engine = eng
+                    return True, "Engine: EEVEE"
+                except Exception:
+                    pass
+        if "workbench" in q_clean:
+            try:
+                scene.render.engine = "BLENDER_WORKBENCH"
+                return True, "Engine: Workbench"
+            except Exception:
+                pass
+        m_smp = re.search(r"\b(?:render\s+)?samples\s+(\d+)", q_clean)
+        if m_smp:
+            n_s = max(1, min(4096, int(m_smp.group(1))))
+            try:
+                if scene.render.engine == "CYCLES" and hasattr(scene, "cycles"):
+                    scene.cycles.samples = n_s
+                elif hasattr(scene, "eevee"):
+                    scene.eevee.taa_render_samples = n_s
+                return True, f"Render Samples: {n_s}"
+            except Exception:
+                pass
+        if "transparent background" in q_clean or "film transparent" in q_clean:
+            scene.render.film_transparent = (False if "off" in q_clean else (True if "on" in q_clean else not scene.render.film_transparent))
+            return True, f"Transparent Film: {'On' if scene.render.film_transparent else 'Off'}"
+        if "denoise" in q_clean and hasattr(scene, "cycles"):
+            scene.cycles.use_denoising = (False if "off" in q_clean else (True if "on" in q_clean else not scene.cycles.use_denoising))
+            return True, f"Denoise: {'On' if scene.cycles.use_denoising else 'Off'}"
+        if q_clean in ("render animation", "render video"):
+            ok, lbl = _invoke_operator("render.render", {"animation": True})
+            if ok:
+                return True, "Rendering Animation..."
+        if q_clean in ("align camera", "camera to view", "align camera to view", "snap camera to view"):
+            ok, _ = _invoke_operator("view3d.camera_to_view", {}, prefer_exec=True)
+            if ok:
+                return True, "Camera Aligned to View"
+        if q_clean in ("lock camera", "lock camera to view", "unlock camera"):
+            if area and area.type == "VIEW_3D" and area.spaces.active:
+                sp = area.spaces.active
+                sp.lock_camera = (False if "unlock" in q_clean else not getattr(sp, "lock_camera", False))
+                return True, f"Lock Camera: {'On' if sp.lock_camera else 'Off'}"
+        if q_clean in ("use compositor", "enable compositor", "compositor nodes"):
+            scene.use_nodes = True
+            return True, "Compositor Nodes Enabled"
+
+    # --- G. SMART VISIBLE BEVEL / INSET / SUBDIVIDE / EXTRUDE (Never 0.0!) ---
+    if re.match(r"^bevel(?:\s+.*)?$", q_clean) and obj is not None and obj.type == "MESH":
+        amt = _v18_parse_float(q_clean, "bevel", _v18_parse_float(q_clean, "width", _v18_parse_float(q_clean, "offset", 0.1)))
+        segs = _v18_parse_int(q_clean, "segments", 2)
+        if ctx.mode == "EDIT_MESH":
+            _ensure_edit_has_selection(ctx)
+            ok, _ = _invoke_operator("mesh.bevel", {"offset": max(0.01, abs(amt)), "segments": max(1, min(12, segs)), "affect": "EDGES"}, prefer_exec=True)
+            if ok:
+                _push_undo(f"Bevel {amt:g}")
+                return True, f"Beveled ({amt:g}, segs {segs})"
+        else:
+            mod = obj.modifiers.new(name="Bevel", type="BEVEL")
+            mod.width = max(0.01, abs(amt))
+            mod.segments = max(1, min(12, segs))
+            _STATE["active_mod_name"] = mod.name
+            _push_undo(f"Bevel Modifier {amt:g}")
+            return True, f"Bevel ({amt:g}, segs {segs})"
+
+    if re.match(r"^subdivide(?:\s+\d+)?$", q_clean) and obj is not None and obj.type == "MESH":
+        m_c = re.search(r"(\d+)", q_clean)
+        cuts = max(1, min(10, int(m_c.group(1)))) if m_c else 2
+        if ctx.mode == "EDIT_MESH":
+            _ensure_edit_has_selection(ctx)
+            ok, _ = _invoke_operator("mesh.subdivide", {"number_cuts": cuts}, prefer_exec=True)
+            if ok:
+                _push_undo(f"Subdivide {cuts}")
+                return True, f"Subdivided ({cuts})"
+        else:
+            mod = obj.modifiers.new(name="Subdivision", type="SUBSURF")
+            mod.levels = min(4, cuts)
+            mod.render_levels = min(4, cuts)
+            _STATE["active_mod_name"] = mod.name
+            _push_undo(f"Subsurf {mod.levels}")
+            return True, f"Subdivision Lvl {mod.levels}"
+
+    if re.match(r"^inset(?:\s+\d+(?:\.\d+)?)?$", q_clean) and obj is not None and obj.type == "MESH":
+        _ensure_edit_mode(ctx)
+        _ensure_edit_has_selection(ctx)
+        m_t = re.search(r"(\d+(?:\.\d+)?)", q_clean)
+        thick = max(0.01, float(m_t.group(1))) if m_t else 0.1
+        ok, _ = _invoke_operator("mesh.inset", {"thickness": thick, "depth": 0.0}, prefer_exec=True)
+        if ok:
+            _push_undo(f"Inset {thick:g}")
+            return True, f"Inset ({thick:g})"
+
+    return False, ""
+
+
 def _exec_natural_operator(ctx, area, raw_query):
     raw_fixed = _v18_normalize_query(raw_query)
     if not raw_fixed:
@@ -2664,6 +3295,11 @@ def _exec_natural_operator(ctx, area, raw_query):
         ok, _ = _invoke_operator("view3d.zoom", {"delta": delta})
         if ok:
             return True, f"Zoom {m_zm.group(1).title()} {steps}"
+
+    # 0. V22 Full-Blender Domains (Rigging, Animation, UV, Sculpt, Render, Smart Bevel/Subdivide/Inset)
+    ok, lbl = _v22_exec_full_blender_domains(ctx, area, q_clean)
+    if ok:
+        return True, lbl
 
     # 1. Layer 4: Workspaces, Properties Tabs, Go Back, Collections, Scene Objects, Reset All
     ok, lbl = _exec_navigation_or_scene(ctx, area, q_clean)
@@ -2752,49 +3388,62 @@ def _exec_natural_operator(ctx, area, raw_query):
             _track_active_object(ctx)
             return True, lbl
 
-    # 7. Dynamic search across ALL ~2,000+ real registered Blender operators!
+    # 7. Dynamic search across ALL ~2,500+ REAL registered Blender 5.3 operators across ALL tabs & areas!
+    # Strip trailing numeric argument for name matching, then bind it dynamically to live RNA params!
+    q_op_search = re.sub(r"\s+-?\d+(?:\.\d+)?$", "", q_alias).strip() or q_alias
+    q_words = set(q_op_search.split())
+    # Ignore long casual non-command chatter (6+ words with no exact match)
+    if len(q_words) > 6:
+        return False, ""
+
     index = _build_operator_index()
-    mode_pref_mod = "mesh" if ctx.mode == "EDIT_MESH" else ("sculpt" if ctx.mode == "SCULPT" else "object")
+    mode_pref_mod = (
+        "mesh" if ctx.mode == "EDIT_MESH"
+        else ("sculpt" if ctx.mode == "SCULPT"
+        else ("pose" if ctx.mode == "POSE"
+        else ("armature" if ctx.mode == "EDIT_ARMATURE"
+        else "object")))
+    )
 
-    best_score = 0.0
-    best_entry = None
-    q_words = set(q_alias.split())
-
-    for norm_label, norm_op, idname, label, mod_name in index:
+    candidates = []
+    for norm_label, norm_op, combo, desc, idname, label, mod_name in index:
         score = 0.0
-        if q_alias == norm_label or q_alias == norm_op:
-            score = 1.0
-        elif norm_label.startswith(q_alias + " ") or q_alias in norm_label:
-            score = 0.86
-        elif q_words and q_words.issubset(set(norm_label.split())):
-            score = 0.82
-        else:
-            ratio = difflib.SequenceMatcher(None, q_alias, norm_label).ratio()
-            if ratio >= 0.78:
-                score = ratio * 0.85
+        if q_op_search == norm_label or q_op_search == norm_op or q_op_search == combo:
+            score = 1.05
+        elif q_op_search == idname.replace(".", " "):
+            score = 1.05
+        elif len(q_op_search) >= 4 and (norm_label.startswith(q_op_search + " ") or combo.startswith(q_op_search + " ")):
+            score = 0.90
+        elif q_words and q_words.issubset(set(combo.split())):
+            score = 0.87
+        elif q_words and len(q_words) >= 2 and q_words.issubset(set(norm_label.split())):
+            score = 0.85
+        elif len(q_op_search) >= 5:
+            ratio = difflib.SequenceMatcher(None, q_op_search, norm_label).ratio()
+            if ratio >= 0.82:
+                score = ratio * 0.90
 
-        if score <= 0.0:
+        if score < 0.80:
             continue
 
         if mod_name == mode_pref_mod:
             score += 0.08
-        elif mod_name in ("view3d", "transform", "wm", "ed"):
+        elif mod_name in ("view3d", "transform", "wm", "ed", "uv", "anim", "render", "node"):
             score += 0.03
+        candidates.append((score, idname, label, mod_name))
 
-        if score > best_score:
-            op = _resolve_op(idname)
-            try:
-                if op is not None and op.poll():
-                    best_score = score
-                    best_entry = (idname, label)
-            except Exception:
-                pass
-
-    if best_entry is not None and best_score >= 0.74:
-        idname, label = best_entry
-        ok, invoked_lbl = _invoke_operator(idname, {})
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for score, idname, label, mod_name in candidates[:12]:
+        op = _resolve_op(idname)
+        if op is None:
+            continue
+        dyn_kwargs = _extract_dynamic_op_kwargs(op, q_clean)
+        if mod_name in ("mesh", "uv") and ctx.mode == "EDIT_MESH":
+            _ensure_edit_has_selection(ctx)
+        ok, invoked_lbl = _invoke_operator(idname, dyn_kwargs, prefer_exec=bool(dyn_kwargs))
         if ok:
             _track_active_object(ctx)
+            _push_undo(invoked_lbl or label)
             return True, invoked_lbl or label
 
     return False, ""
