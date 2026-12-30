@@ -2517,7 +2517,76 @@ def _v18_create_stairs(ctx, cmd_low):
     return True, f"Added {obj.name} ({n_steps})"
 
 
+def _v25_remove_pointer_arrow():
+    arr = bpy.data.objects.get("__BF_Pointer_Arrow__")
+    if arr is not None:
+        ad = arr.data
+        try:
+            bpy.data.objects.remove(arr, do_unlink=True)
+        except Exception:
+            pass
+        if ad and getattr(ad, "users", 1) == 0 and isinstance(ad, bpy.types.Mesh):
+            try:
+                bpy.data.meshes.remove(ad)
+            except Exception:
+                pass
+
+
+def _v25_spawn_pointer_arrow(ctx, target_obj):
+    _v25_remove_pointer_arrow()
+    if target_obj is None:
+        return
+    try:
+        bmin, bmax = _world_bbox(target_obj)
+        span = bmax - bmin
+        cx = (bmin.x + bmax.x) * 0.5
+        cy = (bmin.y + bmax.y) * 0.5
+        top_z = bmax.z
+        sz = max(0.06, min(0.55, max(span.x, span.y, span.z) * 0.45))
+        gap = max(0.04, sz * 0.35)
+        bm = bmesh.new()
+        # Downward pointing arrowhead cone (tip at z=0, base at z=sz)
+        ret_c = bmesh.ops.create_cone(
+            bm, cap_ends=True, cap_tris=False, segments=12,
+            radius1=0.001, radius2=sz * 0.42, depth=sz,
+        )
+        for v in (ret_c.get("verts", ()) if isinstance(ret_c, dict) else ()):
+            if hasattr(v, "co"):
+                v.co.z += sz * 0.5
+        # Vertical shaft above cone
+        ret_s = bmesh.ops.create_cone(
+            bm, cap_ends=True, cap_tris=False, segments=10,
+            radius1=sz * 0.14, radius2=sz * 0.14, depth=sz * 1.1,
+        )
+        for v in (ret_s.get("verts", ()) if isinstance(ret_s, dict) else ()):
+            if hasattr(v, "co"):
+                v.co.z += sz * 1.55
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        mesh = bpy.data.meshes.new("__BF_Pointer_Arrow___Mesh")
+        bm.normal_update()
+        bm.to_mesh(mesh)
+        bm.free()
+        arrow = bpy.data.objects.new("__BF_Pointer_Arrow__", mesh)
+        arrow.location = Vector((cx, cy, top_z + gap))
+        try:
+            arrow.color = (1.0, 0.88, 0.05, 1.0)
+        except Exception:
+            pass
+        ctx.collection.objects.link(arrow)
+        amat = bpy.data.materials.get("__BF_ARROW_GLOW__")
+        if amat is None:
+            amat, _, bsdf = _v18_fresh_pbr("__BF_ARROW_GLOW__")
+            _v18_set_socket(bsdf, ("Base Color",), (1.0, 0.88, 0.05, 1.0))
+            _v18_set_socket(bsdf, ("Emission Color", "Emission"), (1.0, 0.88, 0.05, 1.0))
+            _v18_set_socket(bsdf, ("Emission Strength",), 8.0)
+            _v18_set_socket(bsdf, ("Roughness",), 0.15)
+        _v18_assign_mat(arrow, amat)
+    except Exception:
+        pass
+
+
 def _v18_clear_highlight(area=None):
+    _v25_remove_pointer_arrow()
     obj_name = _HIGHLIGHT_STATE.get("obj_name")
     orig_ct = _HIGHLIGHT_STATE.get("orig_color_type")
     if orig_ct and area is not None and getattr(area, "spaces", None) and area.spaces.active:
@@ -2604,6 +2673,7 @@ def _v18_highlight_object(ctx, area, obj_name):
             _v18_assign_mat(obj, hl)
     except Exception:
         pass
+    _v25_spawn_pointer_arrow(ctx, obj)
     ctx.view_layer.update()
     return True, "Glowing: " + obj.name
 
@@ -3271,16 +3341,14 @@ def _v22_exec_full_blender_domains(ctx, area, q_clean):
 
 
 # ==============================================================================
-# V24 NATIVE-SYNCED ENGINEERING & INSPECTION ENGINE:
-#   - Smart Hero Bounds (skips 2D flat Floor/Ground planes so Explode, Section Cut,
-#     Floor Plan, and Camera Frame focus cleanly on real 3D assemblies!)
-#   - Native Blender BUILD Modifier Drafting-Board Step Player (speed 0.25x..3x,
-#     Pause/Resume, Prev/Next, Live Dimensions & Elapsed Timer HUD!)
-#   - Native Parts Inspector (Highlight vs Isolate + Live obj.dimensions Resize!)
-#   - Continuous Analog Walk Vector driving native region_3d.view_location/rotation!
-#   - Fixed Multi-Branch Procedural Tree (local child origin + organic foliage!)
-#   - Smart Camera Look-At-Center + Auto Camera View Switch!
-#   - Full Reset All Modes (auto-exits Blender native Local View / Isolate!)
+# V25 NATIVE-SYNCED ENGINEERING, MECHANICAL HINGES, STRESS TEST & HOLLYWOOD VCAM:
+#   1. Smart Selected-Hierarchy OR Full-Scene Explode (handles Tree & multi-part!)
+#   2. Persistent Native BUILD Modifier Step Player (stays open at finish for REPLAY!)
+#   3. Dual HL/ISO Parts Inspector + 3D Indicator Arrow + Live Native Resize!
+#   4. Native Mechanical Hinges & Smooth Folding (Empty Pivots + LIMIT_ROTATION!)
+#   5. Real Structural Stress Test Heatmap (Euler-Bernoulli Bending + Native Color
+#      Attributes + VertexColor Shader + Solid Vertex Shading + Elastic Deflection!)
+#   6. Hollywood Gyroscope Virtual Camera (VCam / Steadicam + Native Keyframes!)
 # ==============================================================================
 _V23_EXPLODE_ORIG = {}
 _V23_SECTION_STATE = {"axis": "", "flip": False}
@@ -3288,6 +3356,7 @@ _V24_ISOLATE_HIDDEN = []
 _V23_BUILD_PLAYER = {
     "active": False,
     "paused": False,
+    "done": False,
     "names": [],
     "index": 0,
     "speed": 1.0,
@@ -3295,6 +3364,29 @@ _V23_BUILD_PLAYER = {
     "orig_frame": 1,
     "cur_frame": 1.0,
     "t0": 0.0,
+}
+_V25_HINGE_STATE = {
+    "folded": False,
+    "animating": False,
+    "pivots": [],      # list of dict: {pivot_name, part_name, axis_idx, target_rad, cur_rad, open_rad}
+    "target_folded": False,
+}
+_V25_STRESS_STATE = {
+    "active": False,
+    "obj_name": None,
+    "orig_mesh_name": None,
+    "orig_mats": None,
+    "orig_color_type": None,
+    "load_kg": 50.0,
+    "spot": "center",
+}
+_V25_VCAM_STATE = {
+    "active": False,
+    "cam_name": None,
+    "base_euler": (1.1, 0.0, 0.7),
+    "recording": False,
+    "rec_frame": 1,
+    "prev_persp": "PERSP",
 }
 
 
@@ -3355,34 +3447,79 @@ def _v23_scene_bounds(objs=None):
     return vmin, vmax, (vmin + vmax) * 0.5
 
 
-def _v23_explode(ctx, factor=1.35):
+def _v23_explode(ctx, factor=1.35, force_all=False):
+    """Smart Selected-Hierarchy OR Whole-Scene Explode (handles Tree_Trunk->Tree_Canopy & multi-part cleanly!)."""
     _v18_ensure_object_mode(ctx)
-    # Exclude static ground planes & parented child canopies (they move with their parent!)
-    meshes = [o for o in _v24_hero_meshes(ctx, include_trees=False) if getattr(o, "parent", None) is None]
+    meshes = []
+    mode_lbl = "Assembly"
+
+    if not force_all:
+        sel = [o for o in getattr(ctx, "selected_objects", ()) if o.type == "MESH" and not _v24_is_ground_plane(o) and not o.name.startswith("__BF_")]
+        if len(sel) >= 2:
+            meshes = list(sel)
+            mode_lbl = "Selected"
+        elif len(sel) == 1:
+            root_sel = sel[0]
+            # Check if this selected object has mesh children OR a mesh parent (e.g. Tree_Trunk <-> Tree_Canopy)!
+            family = [root_sel]
+            for ch in getattr(root_sel, "children", ()):
+                if ch.type == "MESH" and ch not in family:
+                    family.append(ch)
+            par = getattr(root_sel, "parent", None)
+            if par is not None and par.type == "MESH" and not par.name.startswith("__BF_"):
+                if par not in family:
+                    family.append(par)
+                for ch in getattr(par, "children", ()):
+                    if ch.type == "MESH" and ch not in family:
+                        family.append(ch)
+            if len(family) >= 2:
+                meshes = family
+                mode_lbl = root_sel.name
+
     if len(meshes) < 2:
-        meshes = [o for o in _v24_hero_meshes(ctx, include_trees=True) if getattr(o, "parent", None) is None]
+        meshes = _v24_hero_meshes(ctx, include_trees=True)
+        mode_lbl = "All"
+
     if len(meshes) < 2:
-        return False, "Need 2+ assembly parts to explode"
+        return False, "Need 2+ parts to explode"
+
     if not _V23_EXPLODE_ORIG:
         for o in meshes:
             _V23_EXPLODE_ORIG[o.name] = (float(o.location.x), float(o.location.y), float(o.location.z))
-    xs, ys, zs = [], [], []
+    else:
+        for o in meshes:
+            if o.name not in _V23_EXPLODE_ORIG:
+                _V23_EXPLODE_ORIG[o.name] = (float(o.location.x), float(o.location.y), float(o.location.z))
+
+    # Compute world centroid from original roots
+    world_pts = []
     for o in meshes:
-        orig = _V23_EXPLODE_ORIG.get(o.name, (o.location.x, o.location.y, o.location.z))
-        xs.append(orig[0]); ys.append(orig[1]); zs.append(orig[2])
-    cx = sum(xs) / float(len(xs))
-    cy = sum(ys) / float(len(ys))
-    cz = sum(zs) / float(len(zs))
+        try:
+            bmin, bmax = _world_bbox(o)
+            world_pts.append((bmin + bmax) * 0.5)
+        except Exception:
+            world_pts.append(o.location.copy())
+    cx = sum(p.x for p in world_pts) / float(len(world_pts))
+    cy = sum(p.y for p in world_pts) / float(len(world_pts))
+    cz = sum(p.z for p in world_pts) / float(len(world_pts))
     f = max(0.1, min(6.0, float(factor)))
+
     for idx, o in enumerate(meshes):
-        ox, oy, oz = _V23_EXPLODE_ORIG.get(o.name, (o.location.x, o.location.y, o.location.z))
-        dx, dy, dz = ox - cx, oy - cy, oz - cz
-        if abs(dx) < 1e-4 and abs(dy) < 1e-4 and abs(dz) < 1e-4:
-            dz = 0.25 * ((idx % 4) + 1)
-        o.location = Vector((ox + dx * f, oy + dy * f, oz + dz * f + abs(dz) * 0.15))
+        ox, oy, oz = _V23_EXPLODE_ORIG[o.name]
+        par = getattr(o, "parent", None)
+        if par is not None and par.type == "MESH" and par in meshes:
+            # Child mesh (e.g., Tree_Canopy under Tree_Trunk): lift cleanly in local Z!
+            lift = max(0.45, float(getattr(par.dimensions, "z", 1.0)) * 0.45) * f
+            o.location = Vector((ox, oy, oz + lift))
+        else:
+            dx, dy, dz = ox - cx, oy - cy, oz - cz
+            if abs(dx) < 1e-4 and abs(dy) < 1e-4 and abs(dz) < 1e-4:
+                dz = 0.25 * ((idx % 4) + 1)
+            o.location = Vector((ox + dx * f, oy + dy * f, oz + dz * f + abs(dz) * 0.18))
+
     ctx.view_layer.update()
     _push_undo("Exploded View")
-    return True, f"Exploded ({len(meshes)} parts, x{f:g})"
+    return True, f"Exploded {mode_lbl} ({len(meshes)} parts, x{f:g})"
 
 
 def _v23_reset_explode(ctx):
@@ -3426,7 +3563,6 @@ def _v23_reset_section(ctx):
 
 def _v23_apply_section(ctx, axis="X", flip=False):
     _v18_ensure_object_mode(ctx)
-    # Strictly section real 3D hero assembly (skip flat 2D floor planes & distant trees!)
     meshes = _v24_hero_meshes(ctx, include_trees=False)
     if not meshes:
         return False, "No 3D meshes to section"
@@ -3537,7 +3673,6 @@ def _v24_unisolate_all(ctx, area=None):
             except Exception:
                 pass
     _V24_ISOLATE_HIDDEN.clear()
-    # Also exit native Blender Local View if currently active!
     if area and getattr(area, "spaces", None) and area.spaces.active:
         if getattr(area.spaces.active, "local_view", None) is not None:
             _invoke_operator("view3d.localview", {}, prefer_exec=True)
@@ -3599,7 +3734,10 @@ def _v24_resize_part(ctx, obj_name, w_mm, d_mm, h_mm):
         return False, f"Resize err: {exc}"
 
 
-def _v24_emit_build_hud(active, step_idx, total, obj, speed, paused, elapsed_sec):
+# ==============================================================================
+# PERSISTENT NATIVE BUILD MODIFIER STEP PLAYER (NEVER VANISHES ON FINISH!)
+# ==============================================================================
+def _v24_emit_build_hud(active, step_idx, total, obj, speed, paused, done, elapsed_sec):
     w_mm = d_mm = h_mm = 0.0
     mat_name = "None"
     name = ""
@@ -3628,6 +3766,7 @@ def _v24_emit_build_hud(active, step_idx, total, obj, speed, paused, elapsed_sec
         "material": mat_name,
         "speed": float(speed),
         "paused": bool(paused),
+        "done": bool(done),
         "elapsed": f"{sec_i // 60:02d}:{sec_i % 60:02d}",
     }
     try:
@@ -3646,8 +3785,8 @@ def _v23_build_player_tick():
     if total == 0:
         bp["active"] = False
         return None
-    if bp["paused"]:
-        return 0.12
+    if bp["paused"] or bp["done"]:
+        return 0.14
 
     fpp = bp["frames_per_part"]
     max_frame = float(total * fpp + 2)
@@ -3665,12 +3804,14 @@ def _v23_build_player_tick():
     elapsed = max(0.0, time.monotonic() - bp["t0"])
 
     if bp["cur_frame"] >= max_frame:
-        _v23_stop_build_player(bpy.context)
-        _v24_emit_build_hud(False, total, total, cur_obj, bp["speed"], False, elapsed)
-        _write_status(f"OK|Build Replay Done ({total} parts)")
-        return None
+        # STAY ACTIVE & PAUSED AT END so user can tap REPLAY, PREV, NEXT or EXIT anytime!
+        bp["paused"] = True
+        bp["done"] = True
+        _v24_emit_build_hud(True, total, total, cur_obj, bp["speed"], True, True, elapsed)
+        _write_status(f"OK|Build Done ({total} parts) — Tap REPLAY or EXIT")
+        return 0.18
 
-    _v24_emit_build_hud(True, cur_idx, total, cur_obj, bp["speed"], False, elapsed)
+    _v24_emit_build_hud(True, cur_idx, total, cur_obj, bp["speed"], False, False, elapsed)
     return 0.08
 
 
@@ -3683,7 +3824,6 @@ def _v23_start_build_player(ctx):
     names = [o.name for o in meshes]
     fpp = 16 if len(names) <= 40 else (8 if len(names) <= 150 else 3)
 
-    # Attach Blender's REAL native BUILD modifier so each part draws face-by-face!
     for idx, o in enumerate(meshes):
         try:
             o.hide_viewport = False
@@ -3706,13 +3846,16 @@ def _v23_start_build_player(ctx):
     bp["orig_frame"] = orig_f
     bp["cur_frame"] = 1.0
     bp["paused"] = False
+    bp["done"] = False
     bp["t0"] = time.monotonic()
     bp["active"] = True
 
-    _v24_emit_build_hud(True, 1, len(names), meshes[0], bp["speed"], False, 0.0)
+    _v24_emit_build_hud(True, 1, len(names), meshes[0], bp["speed"], False, False, 0.0)
     try:
         if bpy.app.timers.is_registered(_v23_build_player_tick):
             bpy.app.timers.unregister(_v23_build_player_tick)
+        if bpy.app.timers.is_registered(_v25_fold_anim_tick):
+            bpy.app.timers.unregister(_v25_fold_anim_tick)
         bpy.app.timers.register(_v23_build_player_tick, first_interval=0.10, persistent=False)
     except Exception:
         _v23_stop_build_player(ctx)
@@ -3725,6 +3868,7 @@ def _v23_stop_build_player(ctx):
     was_active = bp["active"]
     bp["active"] = False
     bp["paused"] = False
+    bp["done"] = False
     try:
         if bpy.app.timers.is_registered(_v23_build_player_tick):
             bpy.app.timers.unregister(_v23_build_player_tick)
@@ -3745,8 +3889,8 @@ def _v23_stop_build_player(ctx):
             ctx.scene.frame_set(bp.get("orig_frame", 1))
         except Exception:
             pass
-        _v24_emit_build_hud(False, len(bp["names"]), len(bp["names"]), None, bp["speed"], False, 0.0)
-    return True, f"Build Player Stopped ({cleaned})"
+        _v24_emit_build_hud(False, len(bp["names"]), len(bp["names"]), None, bp["speed"], False, False, 0.0)
+    return True, f"Build Player Exited ({cleaned})"
 
 
 def _v24_build_player_control(ctx, action, speed=None):
@@ -3759,9 +3903,30 @@ def _v24_build_player_control(ctx, action, speed=None):
     if act == "stop":
         return _v23_stop_build_player(ctx)
     if not bp["active"]:
-        return False, "Build Player not running"
-    if act == "pause_toggle":
-        bp["paused"] = not bp["paused"]
+        return _v23_start_build_player(ctx)
+    if act == "replay":
+        bp["cur_frame"] = 1.0
+        bp["index"] = 1
+        bp["paused"] = False
+        bp["done"] = False
+        bp["t0"] = time.monotonic()
+        try:
+            ctx.scene.frame_set(1)
+        except Exception:
+            pass
+    elif act == "pause_toggle":
+        if bp["done"]:
+            bp["cur_frame"] = 1.0
+            bp["index"] = 1
+            bp["paused"] = False
+            bp["done"] = False
+            bp["t0"] = time.monotonic()
+            try:
+                ctx.scene.frame_set(1)
+            except Exception:
+                pass
+        else:
+            bp["paused"] = not bp["paused"]
     elif act == "speed" and speed is not None:
         bp["speed"] = max(0.25, min(4.0, float(speed)))
     elif act in ("prev", "next"):
@@ -3772,6 +3937,7 @@ def _v24_build_player_control(ctx, action, speed=None):
         bp["index"] = new_idx
         bp["cur_frame"] = float(new_idx * fpp)
         bp["paused"] = True
+        bp["done"] = (new_idx >= total)
         try:
             ctx.scene.frame_set(int(bp["cur_frame"]))
         except Exception:
@@ -3779,8 +3945,567 @@ def _v24_build_player_control(ctx, action, speed=None):
     names = bp["names"]
     cur_obj = bpy.data.objects.get(names[bp["index"] - 1]) if (names and 1 <= bp["index"] <= len(names)) else None
     elapsed = max(0.0, time.monotonic() - bp["t0"])
-    _v24_emit_build_hud(True, bp["index"], len(names), cur_obj, bp["speed"], bp["paused"], elapsed)
+    _v24_emit_build_hud(True, bp["index"], len(names), cur_obj, bp["speed"], bp["paused"], bp["done"], elapsed)
     return True, f"Build {act.title()} ({bp['speed']:g}x)"
+
+
+# ==============================================================================
+# FEATURE 1 (STAGE 2A): NATIVE MECHANICAL HINGES & SMOOTH FOLDING ENGINE
+#   Creates REAL native Blender Empty Hinge Pivots + LIMIT_ROTATION Constraints
+#   and smoothly animates folding/unfolding via native rotation_euler!
+# ==============================================================================
+def _v25_setup_auto_hinges(ctx):
+    """Auto-detects foldable legs & laptop screens and creates real native Blender Hinge Pivots + LIMIT_ROTATION!"""
+    _v18_ensure_object_mode(ctx)
+    # Reuse existing valid pivots if already created
+    valid_existing = [p for p in _V25_HINGE_STATE["pivots"] if bpy.data.objects.get(p["pivot_name"]) and bpy.data.objects.get(p["part_name"])]
+    if valid_existing:
+        _V25_HINGE_STATE["pivots"] = valid_existing
+        return valid_existing
+
+    _V25_HINGE_STATE["pivots"] = []
+    hero = _v24_hero_meshes(ctx, include_trees=False)
+    if not hero:
+        return []
+    _, _, center = _v23_scene_bounds(hero)
+
+    candidates = []
+    for o in hero:
+        low = o.name.lower()
+        if any(k in low for k in ("leg", "foot", "stand", "door", "flap", "lid", "screen")):
+            candidates.append(o)
+
+    if not candidates:
+        # Fallback: detect tall slender vertical supports below the tabletop center!
+        for o in hero:
+            try:
+                if o.dimensions.z > max(o.dimensions.x, o.dimensions.y) * 1.8:
+                    candidates.append(o)
+            except Exception:
+                pass
+
+    pivots = []
+    for o in candidates:
+        low = o.name.lower()
+        bmin, bmax = _world_bbox(o)
+        ocx = (bmin.x + bmax.x) * 0.5
+        ocy = (bmin.y + bmax.y) * 0.5
+
+        if "screen" in low or "lid" in low:
+            # Pivot at bottom edge of laptop screen, folding forward (-X) flat onto keyboard!
+            piv_loc = Vector((ocx, ocy, bmin.z))
+            axis_idx = 0
+            fold_deg = -72.0
+        else:
+            # Leg pivot at top joint under tabletop, folding 90 deg INWARD toward table center!
+            piv_loc = Vector((ocx, ocy, bmax.z))
+            axis_idx = 1  # Rotate around Y axis so Left/Right legs fold inward along X!
+            fold_deg = -88.0 if ocx < center.x else 88.0
+
+        piv_name = f"__BF_Hinge_{o.name}"
+        piv = bpy.data.objects.get(piv_name)
+        if piv is None:
+            piv = bpy.data.objects.new(piv_name, None)
+            try:
+                piv.empty_display_type = "ARROWS"
+                piv.empty_display_size = 0.08
+            except Exception:
+                pass
+            ctx.collection.objects.link(piv)
+        piv.location = piv_loc
+        piv.rotation_euler = Euler((0.0, 0.0, 0.0), "XYZ")
+
+        # Parent part to Hinge Pivot cleanly WITHOUT jumping position!
+        try:
+            if o.parent != piv:
+                orig_loc = o.location.copy()
+                o.parent = piv
+                o.location = Vector((orig_loc.x - piv_loc.x, orig_loc.y - piv_loc.y, orig_loc.z - piv_loc.z))
+        except Exception:
+            pass
+
+        # Attach REAL native Blender LIMIT_ROTATION constraint to the hinge pivot!
+        try:
+            c_lim = next((c for c in getattr(piv, "constraints", ()) if c.name == "BF_HingeLimit"), None)
+            if c_lim is None and hasattr(piv, "constraints"):
+                c_lim = piv.constraints.new(type="LIMIT_ROTATION")
+                c_lim.name = "BF_HingeLimit"
+            if c_lim is not None:
+                c_lim.owner_space = "LOCAL"
+                c_lim.use_limit_x = True
+                c_lim.use_limit_y = True
+                c_lim.use_limit_z = True
+                lo = min(0.0, math.radians(fold_deg))
+                hi = max(0.0, math.radians(fold_deg))
+                c_lim.min_x = lo if axis_idx == 0 else 0.0
+                c_lim.max_x = hi if axis_idx == 0 else 0.0
+                c_lim.min_y = lo if axis_idx == 1 else 0.0
+                c_lim.max_y = hi if axis_idx == 1 else 0.0
+                c_lim.min_z = lo if axis_idx == 2 else 0.0
+                c_lim.max_z = hi if axis_idx == 2 else 0.0
+        except Exception:
+            pass
+
+        pivots.append({
+            "pivot_name": piv_name,
+            "part_name": o.name,
+            "axis_idx": axis_idx,
+            "fold_rad": math.radians(fold_deg),
+            "cur_rad": 0.0,
+            "target_rad": 0.0,
+        })
+
+    _V25_HINGE_STATE["pivots"] = pivots
+    ctx.view_layer.update()
+    return pivots
+
+
+def _v25_fold_anim_tick():
+    hs = _V25_HINGE_STATE
+    if not hs["animating"]:
+        return None
+    still_moving = False
+    for p in hs["pivots"]:
+        piv = bpy.data.objects.get(p["pivot_name"])
+        if piv is None:
+            continue
+        cur = float(p["cur_rad"])
+        tgt = float(p["target_rad"])
+        diff = tgt - cur
+        if abs(diff) <= 0.04:
+            cur = tgt
+        else:
+            cur += diff * 0.28
+            still_moving = True
+        p["cur_rad"] = cur
+        rot = [0.0, 0.0, 0.0]
+        rot[p["axis_idx"]] = cur
+        piv.rotation_euler = Euler(tuple(rot), "XYZ")
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+    if not still_moving:
+        hs["animating"] = False
+        hs["folded"] = hs["target_folded"]
+        _write_status("OK|" + ("Folded Flat ✓" if hs["folded"] else "Unfolded Ready ✓"))
+        return None
+    return 0.04
+
+
+def _v25_set_fold(ctx, fold_on=True, fraction=1.0):
+    pivots = _v25_setup_auto_hinges(ctx)
+    if not pivots:
+        return False, "No foldable legs/hinges found"
+    frac = max(0.0, min(1.0, float(fraction))) if fold_on else 0.0
+    for p in pivots:
+        p["target_rad"] = p["fold_rad"] * frac
+    _V25_HINGE_STATE["target_folded"] = bool(fold_on and frac > 0.05)
+    _V25_HINGE_STATE["animating"] = True
+    try:
+        if bpy.app.timers.is_registered(_v25_fold_anim_tick):
+            bpy.app.timers.unregister(_v25_fold_anim_tick)
+        bpy.app.timers.register(_v25_fold_anim_tick, first_interval=0.02, persistent=False)
+    except Exception:
+        # Instant fallback if timer unavailable
+        for p in pivots:
+            piv = bpy.data.objects.get(p["pivot_name"])
+            if piv is not None:
+                rot = [0.0, 0.0, 0.0]
+                rot[p["axis_idx"]] = p["target_rad"]
+                piv.rotation_euler = Euler(tuple(rot), "XYZ")
+                p["cur_rad"] = p["target_rad"]
+        _V25_HINGE_STATE["animating"] = False
+        _V25_HINGE_STATE["folded"] = _V25_HINGE_STATE["target_folded"]
+    ctx.view_layer.update()
+    return True, (f"Folding ({len(pivots)} hinges)..." if _V25_HINGE_STATE["target_folded"] else f"Unfolding ({len(pivots)} hinges)...")
+
+
+def _v25_reset_hinges(ctx):
+    _V25_HINGE_STATE["animating"] = False
+    try:
+        if bpy.app.timers.is_registered(_v25_fold_anim_tick):
+            bpy.app.timers.unregister(_v25_fold_anim_tick)
+    except Exception:
+        pass
+    for p in list(_V25_HINGE_STATE["pivots"]):
+        piv = bpy.data.objects.get(p["pivot_name"])
+        if piv is not None:
+            piv.rotation_euler = Euler((0.0, 0.0, 0.0), "XYZ")
+            p["cur_rad"] = 0.0
+            p["target_rad"] = 0.0
+    _V25_HINGE_STATE["folded"] = False
+    _V25_HINGE_STATE["target_folded"] = False
+    ctx.view_layer.update()
+    return True, "Hinges Reset"
+
+
+# ==============================================================================
+# FEATURE 2 (STAGE 2B): REAL STRUCTURAL STRESS TEST HEATMAP (EULER-BERNOULLI)
+#   - Computes bending moment + support leg distance + yield stress per vertex!
+#   - Writes real Blender Color Attributes (BF_StressMap) + ShaderNodeVertexColor
+#   - Applies visible elastic deflection + 3D load weight block + Live HUD JSON!
+# ==============================================================================
+def _v25_remove_load_weight():
+    lw = bpy.data.objects.get("__BF_LoadWeight__")
+    if lw is not None:
+        ld = lw.data
+        try:
+            bpy.data.objects.remove(lw, do_unlink=True)
+        except Exception:
+            pass
+        if ld and getattr(ld, "users", 1) == 0 and isinstance(ld, bpy.types.Mesh):
+            try:
+                bpy.data.meshes.remove(ld)
+            except Exception:
+                pass
+
+
+def _v25_emit_stress_hud(active, obj_name, load_kg, spot, peak_mpa, yield_mpa, sf, status_lbl):
+    payload = {
+        "active": bool(active),
+        "obj": str(obj_name or ""),
+        "load_kg": round(float(load_kg), 1),
+        "spot": str(spot or "center"),
+        "peak_mpa": round(float(peak_mpa), 1),
+        "yield_mpa": round(float(yield_mpa), 1),
+        "safety_factor": round(float(sf), 2),
+        "verdict": str(status_lbl or "SAFE"),
+    }
+    try:
+        with open(_tmp_file("bf_stress_hud.json"), "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _v25_clear_stress_test(ctx, area=None):
+    _v25_remove_load_weight()
+    ss = _V25_STRESS_STATE
+    if ss["obj_name"]:
+        obj = bpy.data.objects.get(ss["obj_name"])
+        orig_mesh = bpy.data.meshes.get(ss["orig_mesh_name"]) if ss["orig_mesh_name"] else None
+        if obj is not None and orig_mesh is not None:
+            cur_m = obj.data
+            obj.data = orig_mesh
+            if cur_m and cur_m != orig_mesh and getattr(cur_m, "users", 1) == 0:
+                try:
+                    bpy.data.meshes.remove(cur_m)
+                except Exception:
+                    pass
+        if obj is not None and ss["orig_mats"] is not None and hasattr(obj.data, "materials"):
+            try:
+                obj.data.materials.clear()
+                for mn in ss["orig_mats"]:
+                    obj.data.materials.append(bpy.data.materials.get(mn) if mn else None)
+            except Exception:
+                pass
+    if ss["orig_color_type"] and area and getattr(area, "spaces", None) and area.spaces.active:
+        try:
+            area.spaces.active.shading.color_type = ss["orig_color_type"]
+        except Exception:
+            pass
+    ss["active"] = False
+    ss["obj_name"] = None
+    ss["orig_mesh_name"] = None
+    ss["orig_mats"] = None
+    ss["orig_color_type"] = None
+    _v25_emit_stress_hud(False, "", 0.0, "center", 0.0, 35.0, 9.9, "OFF")
+    ctx.view_layer.update()
+    return True, "Stress Test Cleared"
+
+
+def _v25_stress_color_ramp(ratio):
+    """Maps normalized stress ratio (0.0=Zero, 0.5=Warning, >=1.0=Yield/Break) -> Blue->Cyan->Green->Yellow->Red."""
+    r = max(0.0, min(1.25, float(ratio)))
+    if r < 0.25:
+        t = r / 0.25
+        return (0.04, 0.25 + 0.65 * t, 0.95, 1.0)           # Deep Blue -> Cyan
+    if r < 0.55:
+        t = (r - 0.25) / 0.30
+        return (0.05 + 0.85 * t, 0.90, 0.95 * (1.0 - t), 1.0)  # Cyan -> Green -> Yellow
+    if r < 0.90:
+        t = (r - 0.55) / 0.35
+        return (0.95, 0.90 * (1.0 - t * 0.72), 0.04, 1.0)   # Yellow -> Orange
+    return (1.0, 0.06, 0.04, 1.0)                           # Bright Red OVERLOAD!
+
+
+def _v25_run_stress_test(ctx, area, load_kg=100.0, spot="center"):
+    _v18_ensure_object_mode(ctx)
+    ss = _V25_STRESS_STATE
+
+    # Pick load-bearing surface (prefer Table_Top / Deck / active mesh / widest horizontal slab)
+    target = bpy.data.objects.get(ss["obj_name"]) if ss["obj_name"] else None
+    if target is None:
+        hero = _v24_hero_meshes(ctx, include_trees=False)
+        for o in hero:
+            if any(k in o.name.lower() for k in ("top", "deck", "slab", "bridge", "seat", "plank")):
+                target = o
+                break
+        if target is None:
+            ao = ctx.active_object
+            if ao is not None and ao.type == "MESH" and not _v24_is_ground_plane(ao):
+                target = ao
+        if target is None and hero:
+            target = max(hero, key=lambda o: abs(float(o.dimensions.x) * float(o.dimensions.y)))
+    if target is None or target.type != "MESH":
+        return False, "No load-bearing mesh found"
+
+    # Backup pristine original mesh & materials on first stress test run
+    if not ss["active"] or ss["obj_name"] != target.name:
+        if ss["active"]:
+            _v25_clear_stress_test(ctx, area)
+        ss["obj_name"] = target.name
+        ss["orig_mesh_name"] = target.data.name
+        ss["orig_mats"] = [m.name if m else None for m in getattr(target.data, "materials", ())]
+        if area and getattr(area, "spaces", None) and area.spaces.active:
+            try:
+                ss["orig_color_type"] = area.spaces.active.shading.color_type
+            except Exception:
+                pass
+
+    orig_mesh = bpy.data.meshes.get(ss["orig_mesh_name"]) or target.data
+    bmin, bmax = _world_bbox(target)
+    span_x = max(0.05, float(bmax.x - bmin.x))
+    span_y = max(0.05, float(bmax.y - bmin.y))
+    thick_z = max(0.008, float(bmax.z - bmin.z))
+    cx = (bmin.x + bmax.x) * 0.5
+    cy = (bmin.y + bmax.y) * 0.5
+
+    # Detect supporting legs / columns underneath this surface
+    supports = []
+    for o in _v24_hero_meshes(ctx, include_trees=False):
+        if o == target:
+            continue
+        try:
+            smin, smax = _world_bbox(o)
+            if smax.z <= bmax.z + 0.05 and smin.z < bmin.z - 0.02:
+                supports.append(Vector(((smin.x + smax.x) * 0.5, (smin.y + smax.y) * 0.5, bmin.z)))
+        except Exception:
+            pass
+    if not supports:
+        # Default 4 corner supports if standalone slab
+        supports = [
+            Vector((bmin.x + span_x * 0.08, bmin.y + span_y * 0.08, bmin.z)),
+            Vector((bmax.x - span_x * 0.08, bmin.y + span_y * 0.08, bmin.z)),
+            Vector((bmin.x + span_x * 0.08, bmax.y - span_y * 0.08, bmin.z)),
+            Vector((bmax.x - span_x * 0.08, bmax.y - span_y * 0.08, bmin.z)),
+        ]
+
+    # Choose load application point (center, edge, or directly over a leg!)
+    sp_low = str(spot or "center").lower().strip()
+    if "leg" in sp_low:
+        load_pt = supports[0].copy()
+        load_pt.z = bmax.z
+        sp_norm = "leg"
+    elif "edge" in sp_low or "cup" in sp_low:
+        load_pt = Vector((bmax.x - span_x * 0.14, cy, bmax.z))
+        sp_norm = "edge"
+    else:
+        load_pt = Vector((cx, cy, bmax.z))
+        sp_norm = "center"
+
+    # Material mechanical properties (Yield strength in MPa)
+    mat_str = (ss["orig_mats"][0] if (ss["orig_mats"] and ss["orig_mats"][0]) else "wood").lower()
+    if any(k in mat_str for k in ("metal", "silver", "gold", "copper")):
+        yield_mpa = 210.0
+    elif any(k in mat_str for k in ("stone", "brick")):
+        yield_mpa = 18.0
+    elif "marble" in mat_str:
+        yield_mpa = 24.0
+    elif "glass" in mat_str:
+        yield_mpa = 32.0
+    else:
+        yield_mpa = 34.0  # Plywood / Wood default
+
+    # Compute Euler-Bernoulli peak bending stress at load_pt
+    force_n = max(1.0, float(load_kg)) * 9.81
+    d_nearest_sup = min(math.hypot(load_pt.x - s.x, load_pt.y - s.y) for s in supports)
+    eff_span = max(0.03, d_nearest_sup * 2.0)
+    eff_width = max(0.08, min(span_x, span_y) * 0.45)
+    # Bending stress (Pa -> MPa) + direct bearing compression over support
+    bending_mpa = (1.5 * force_n * eff_span) / (eff_width * thick_z * thick_z * 1e6)
+    bearing_mpa = (force_n / (0.015 * 1e6)) * 0.08
+    peak_mpa = max(0.2, bending_mpa + bearing_mpa)
+    safety_factor = yield_mpa / max(0.01, peak_mpa)
+
+    verdict = "SAFE" if safety_factor >= 1.5 else ("WARNING" if safety_factor >= 1.0 else "OVERLOAD!")
+
+    # Build fresh subdivided stress visualization mesh from pristine backup
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(orig_mesh)
+        if len(getattr(bm, "verts", ())) < 200 and hasattr(bmesh.ops, "subdivide_edges"):
+            bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=4, use_grid_fill=True)
+    except Exception:
+        pass
+
+    stress_mesh = bpy.data.meshes.new("__BF_StressMesh__")
+    bm.normal_update()
+    bm.to_mesh(stress_mesh)
+    bm.free()
+
+    # Apply realistic visible elastic deflection + compute per-vertex stress color!
+    mw = target.matrix_world
+    infl_r = max(0.12, max(span_x, span_y) * 0.42)
+    max_sag = min(thick_z * 2.6, max(0.0, (peak_mpa / yield_mpa) * 0.022)) if sp_norm != "leg" else 0.002
+    v_ratios = []
+    for v in getattr(stress_mesh, "vertices", ()):
+        wco = mw @ v.co
+        d_load = math.hypot(wco.x - load_pt.x, wco.y - load_pt.y)
+        d_sup = min(math.hypot(wco.x - s.x, wco.y - s.y) for s in supports)
+        falloff = math.exp(-((d_load / infl_r) ** 2) * 2.4)
+        sup_relief = min(1.0, d_sup / max(0.08, eff_span * 0.45)) if sp_norm != "leg" else 0.35
+        local_mpa = peak_mpa * falloff * (0.28 + 0.72 * sup_relief)
+        v_ratios.append(local_mpa / yield_mpa)
+        # Elastic sag downward near load point (only in local Z)
+        if max_sag > 1e-4 and falloff > 0.05:
+            try:
+                v.co.z -= (max_sag * falloff * sup_relief) / max(0.05, abs(float(target.scale.z)))
+            except Exception:
+                pass
+
+    # Write real Blender 5.3 native Color Attribute (BF_StressMap) so Vertex Colors show in ALL modes!
+    try:
+        if hasattr(stress_mesh, "color_attributes"):
+            ca = stress_mesh.color_attributes.new(name="BF_StressMap", type="FLOAT_COLOR", domain="POINT")
+            for idx_v, rat in enumerate(v_ratios):
+                if idx_v < len(ca.data):
+                    ca.data[idx_v].color = _v25_stress_color_ramp(rat)
+            try:
+                stress_mesh.color_attributes.active_color = ca
+                stress_mesh.color_attributes.render_color_index = 0
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    old_cur = target.data
+    target.data = stress_mesh
+    if old_cur != orig_mesh and getattr(old_cur, "users", 1) == 0:
+        try:
+            bpy.data.meshes.remove(old_cur)
+        except Exception:
+            pass
+
+    # Wire native ShaderNodeVertexColor -> Principled BSDF for Material Preview & Rendered Views!
+    smat = bpy.data.materials.get("__BF_StressMat__")
+    if smat is None:
+        smat, nt, bsdf = _v18_fresh_pbr("__BF_StressMat__")
+        try:
+            vc = nt.nodes.new("ShaderNodeVertexColor")
+            vc.layer_name = "BF_StressMap"
+            nt.links.new(vc.outputs["Color"], bsdf.inputs["Base Color"])
+            _v18_set_socket(bsdf, ("Roughness",), 0.35)
+        except Exception:
+            pass
+    _v18_assign_mat(target, smat)
+
+    # Enable Solid View Vertex Colors so heatmap is vivid even in Solid mode!
+    if area and getattr(area, "spaces", None) and area.spaces.active:
+        try:
+            sh = area.spaces.active.shading
+            if getattr(sh, "type", "") == "SOLID":
+                sh.color_type = "VERTEX"
+        except Exception:
+            pass
+
+    # Spawn visual 3D Load Weight Cylinder sitting right on the tested load spot!
+    _v25_remove_load_weight()
+    try:
+        bm_w = bmesh.new()
+        w_rad = max(0.05, min(0.22, min(span_x, span_y) * 0.18))
+        w_h = max(0.06, min(0.32, 0.06 + (float(load_kg) / 400.0) * 0.22))
+        bmesh.ops.create_cone(bm_w, cap_ends=True, cap_tris=False, segments=24, radius1=w_rad, radius2=w_rad, depth=w_h)
+        wm = bpy.data.meshes.new("__BF_LoadWeight___Mesh")
+        bm_w.normal_update(); bm_w.to_mesh(wm); bm_w.free()
+        wobj = bpy.data.objects.new("__BF_LoadWeight__", wm)
+        wobj.location = Vector((load_pt.x, load_pt.y, load_pt.z + w_h * 0.5))
+        ctx.collection.objects.link(wobj)
+        wcol = "red" if safety_factor < 1.0 else ("orange" if safety_factor < 1.5 else "cyan")
+        _v18_apply_glow(wobj, wcol, 6.0)
+    except Exception:
+        pass
+
+    ss["active"] = True
+    ss["load_kg"] = float(load_kg)
+    ss["spot"] = sp_norm
+    _v25_emit_stress_hud(True, target.name, load_kg, sp_norm, peak_mpa, yield_mpa, safety_factor, verdict)
+    ctx.view_layer.update()
+    return True, f"Stress {load_kg:g}kg ({sp_norm}): {verdict} (SF {safety_factor:.2f}x)"
+
+
+# ==============================================================================
+# FEATURE 3 (HOLLYWOOD #1): PHONE GYROSCOPE VIRTUAL CAMERA (VCam / Steadicam)
+#   Drives Blender's native Scene.camera.rotation_euler live + records REAL
+#   native Timeline Keyframes (`cam.keyframe_insert`) on REC!
+# ==============================================================================
+def _v25_vcam_control(ctx, area, action):
+    vs = _V25_VCAM_STATE
+    act = str(action or "exit").lower().strip()
+    if act == "enter":
+        ok, _ = _v23_camera_look_at(ctx, area=area, target_vec=None, auto_reposition=True, switch_to_cam_view=True)
+        cam = getattr(ctx.scene, "camera", None)
+        if cam is None:
+            return False, "No camera for VCam"
+        vs["active"] = True
+        vs["cam_name"] = cam.name
+        vs["base_euler"] = (float(cam.rotation_euler[0]), float(cam.rotation_euler[1]), float(cam.rotation_euler[2]))
+        vs["recording"] = False
+        vs["rec_frame"] = getattr(ctx.scene, "frame_current", 1)
+        return True, "Gyro VCam ON — Tilt phone!"
+    if act == "recenter":
+        cam = bpy.data.objects.get(vs["cam_name"]) if vs["cam_name"] else getattr(ctx.scene, "camera", None)
+        if cam is not None:
+            vs["base_euler"] = (float(cam.rotation_euler[0]), float(cam.rotation_euler[1]), float(cam.rotation_euler[2]))
+        return True, "VCam Recentered"
+    if act == "rec_start":
+        vs["recording"] = True
+        vs["rec_frame"] = getattr(ctx.scene, "frame_current", 1)
+        return True, f"VCam REC Started @ F{vs['rec_frame']}"
+    if act == "rec_stop":
+        vs["recording"] = False
+        return True, f"VCam Recorded to F{vs['rec_frame']}"
+    # Exit VCam
+    vs["active"] = False
+    vs["recording"] = False
+    if area and area.type == "VIEW_3D" and getattr(area, "spaces", None) and area.spaces.active:
+        rv3d = getattr(area.spaces.active, "region_3d", None)
+        if rv3d is not None:
+            try:
+                rv3d.view_perspective = "PERSP"
+            except Exception:
+                pass
+    return True, "Gyro VCam OFF"
+
+
+def _v25_vcam_pose(ctx, area, pitch, yaw, roll, recording=False):
+    vs = _V25_VCAM_STATE
+    if not vs["active"]:
+        return False, "VCam inactive"
+    cam = bpy.data.objects.get(vs["cam_name"]) if vs["cam_name"] else getattr(ctx.scene, "camera", None)
+    if cam is None:
+        return False, "No camera"
+    bx, by, bz = vs["base_euler"]
+    nx = max(0.05, min(3.05, bx + float(pitch)))
+    ny = max(-0.85, min(0.85, by + float(roll)))
+    nz = bz + float(yaw)
+    cam.rotation_euler = Euler((nx, ny, nz), "XYZ")
+    if recording or vs["recording"]:
+        f = int(vs["rec_frame"])
+        try:
+            ctx.scene.frame_set(f)
+            cam.keyframe_insert(data_path="rotation_euler", frame=f)
+            cam.keyframe_insert(data_path="location", frame=f)
+        except Exception:
+            pass
+        vs["rec_frame"] = f + 1
+    if area:
+        try:
+            area.tag_redraw()
+        except Exception:
+            pass
+    return True, "VCam"
 
 
 def _v23_write_binary_stl_fallback(ctx, filepath, meshes):
@@ -3833,7 +4558,7 @@ def _v23_write_binary_stl_fallback(ctx, filepath, meshes):
                 except Exception:
                     pass
     with open(filepath, "wb") as f:
-        header = b"BlenderFactory V24 3D Print STL".ljust(80, b"\x00")[:80]
+        header = b"BlenderFactory V25 3D Print STL".ljust(80, b"\x00")[:80]
         f.write(header)
         f.write(struct.pack("<I", len(tris)))
         for n, v0, v1, v2 in tris:
@@ -3880,7 +4605,7 @@ def _v23_export_stl(ctx):
         return False, f"STL Export Err: {exc}"
 
 
-def _v23_camera_look_at(ctx, area=None, target_vec=None, auto_reposition=True, switch_to_cam_view=True):
+def _v23_camera_look_at(ctx, area=None, target_vec=None, auto_reposition=True, switch_to_cam_view=False):
     _v18_ensure_object_mode(ctx)
     cam = getattr(ctx.scene, "camera", None)
     if cam is None:
@@ -3894,8 +4619,15 @@ def _v23_camera_look_at(ctx, area=None, target_vec=None, auto_reposition=True, s
     hero = _v24_hero_meshes(ctx, include_trees=False)
     vmin, vmax, center = _v23_scene_bounds(hero)
     span = vmax - vmin
-    radius = max(0.85, math.sqrt(span.x * span.x + span.y * span.y + span.z * span.z) * 0.5)
+    radius = max(0.75, math.sqrt(span.x * span.x + span.y * span.y + span.z * span.z) * 0.5)
     aim = Vector(target_vec) if target_vec is not None else center
+
+    # Proportional camera wireframe size so it NEVER dwarfs a small table!
+    try:
+        if hasattr(cam.data, "display_size"):
+            cam.data.display_size = max(0.14, min(0.75, radius * 0.35))
+    except Exception:
+        pass
 
     if auto_reposition:
         cam.location = Vector((aim.x + radius * 1.65, aim.y - radius * 1.75, aim.z + radius * 1.05))
@@ -3917,7 +4649,6 @@ def _v23_camera_look_at(ctx, area=None, target_vec=None, auto_reposition=True, s
         pass
     ctx.view_layer.update()
 
-    # Automatically switch 3D Viewport into real Blender Camera View so user sees the frame immediately!
     if switch_to_cam_view and area and area.type == "VIEW_3D" and getattr(area, "spaces", None) and area.spaces.active:
         rv3d = getattr(area.spaces.active, "region_3d", None)
         if rv3d is not None:
@@ -3926,11 +4657,10 @@ def _v23_camera_look_at(ctx, area=None, target_vec=None, auto_reposition=True, s
                 area.tag_redraw()
             except Exception:
                 pass
-    return True, f"Camera View ({aim.x:g}, {aim.y:g}, {aim.z:g})"
+    return True, ("Camera View" if switch_to_cam_view else f"Camera Aimed ({aim.x:g}, {aim.y:g}, {aim.z:g})")
 
 
 def _v24_walk_vec(ctx, area, mx=0.0, my=0.0, mz=0.0, yaw=0.0):
-    """Continuous smooth proportional walk vector directly driving Blender's native region_3d!"""
     rv3d = None
     if area and area.type == "VIEW_3D" and getattr(area, "spaces", None) and area.spaces.active:
         rv3d = getattr(area.spaces.active, "region_3d", None)
@@ -3960,20 +4690,19 @@ def _v24_walk_vec(ctx, area, mx=0.0, my=0.0, mz=0.0, yaw=0.0):
             pass
 
     try:
-        # Scale step cleanly to scene size so both 0.7m tables and 40m citadels feel smooth & natural!
         vmin, vmax, _ = _v23_scene_bounds(_v24_hero_meshes(ctx, include_trees=False))
         span = vmax - vmin
-        base_speed = max(0.06, min(0.55, max(span.x, span.y, span.z) * 0.08))
+        base_speed = max(0.05, min(0.50, max(span.x, span.y, span.z) * 0.07))
         loc = rv3d.view_location.copy()
         if abs(mx) > 1e-4 or abs(my) > 1e-4 or abs(mz) > 1e-4:
             rv3d.view_location = (
                 loc
                 + right * (float(mx) * base_speed)
                 + fwd * (float(my) * base_speed)
-                + Vector((0.0, 0.0, float(mz) * base_speed * 0.75))
+                + Vector((0.0, 0.0, float(mz) * base_speed * 0.72))
             )
         if abs(yaw) > 1e-4:
-            rot_z = Euler((0.0, 0.0, math.radians(float(yaw) * 4.5)), "XYZ").to_quaternion()
+            rot_z = Euler((0.0, 0.0, math.radians(float(yaw) * 4.0)), "XYZ").to_quaternion()
             rv3d.view_rotation = rot_z @ rv3d.view_rotation
         area.tag_redraw()
     except Exception:
@@ -4008,14 +4737,10 @@ def _v23_walk_step(ctx, area, action):
         return True, "Focused"
 
     vec_map = {
-        "forward": (0.0, 1.8, 0.0, 0.0),
-        "back": (0.0, -1.8, 0.0, 0.0),
-        "right": (1.8, 0.0, 0.0, 0.0),
-        "left": (-1.8, 0.0, 0.0, 0.0),
-        "up": (0.0, 0.0, 1.5, 0.0),
-        "down": (0.0, 0.0, -1.5, 0.0),
-        "turn_left": (0.0, 0.0, 0.0, 3.0),
-        "turn_right": (0.0, 0.0, 0.0, -3.0),
+        "forward": (0.0, 1.8, 0.0, 0.0), "back": (0.0, -1.8, 0.0, 0.0),
+        "right": (1.8, 0.0, 0.0, 0.0), "left": (-1.8, 0.0, 0.0, 0.0),
+        "up": (0.0, 0.0, 1.5, 0.0), "down": (0.0, 0.0, -1.5, 0.0),
+        "turn_left": (0.0, 0.0, 0.0, 3.0), "turn_right": (0.0, 0.0, 0.0, -3.0),
     }
     if action in vec_map:
         mx, my, mz, yaw = vec_map[action]
@@ -4024,7 +4749,6 @@ def _v23_walk_step(ctx, area, action):
 
 
 def _v23_create_realistic_tree(ctx, cmd_low):
-    """Creates an organic multi-branch tree with properly parented local-origin displaced foliage (ZERO floating offset!)."""
     _v18_ensure_object_mode(ctx)
     height = max(1.8, min(18.0, _v18_parse_float(cmd_low, "height", _v18_parse_float(cmd_low, "size", 4.6))))
     loc = _v18_parse_vec3_after(cmd_low, "at") or (0.0, 0.0, 0.0)
@@ -4084,7 +4808,6 @@ def _v23_create_realistic_tree(ctx, cmd_low):
                 r_top * 0.25,
                 segs=7,
             )
-            # Layered organic foliage tufts clustered right on the branch tip!
             canopy_centers.append((bx * 0.85, by * 0.85, bz + height * 0.03, height * 0.18))
             canopy_centers.append((bx * 1.12, by * 1.12, bz + height * 0.08, height * 0.14))
         canopy_centers.append((0.0, 0.0, trunk_h + height * 0.24, height * 0.23))
@@ -4098,13 +4821,11 @@ def _v23_create_realistic_tree(ctx, cmd_low):
     for cidx, (cx, cy, cz, cr) in enumerate(canopy_centers):
         ret = bmesh.ops.create_icosphere(bm_leaf, subdivisions=2, radius=cr)
         for v in (ret.get("verts", ()) if isinstance(ret, dict) else ()):
-            # Organic leaf-cluster irregularity (flattens slightly & adds bumpy silhouette)
             bump = 1.0 + 0.22 * math.sin(v.co.x * 9.0 + cidx) * math.cos(v.co.y * 9.0 - cidx)
             v.co.x = v.co.x * bump + cx
             v.co.y = v.co.y * bump + cy
             v.co.z = v.co.z * (bump * 0.78) + cz
     bmesh.ops.recalc_face_normals(bm_leaf, faces=bm_leaf.faces)
-    # CRITICAL FIX: Spawn canopy at LOCAL (0, 0, 0) when parenting to trunk_obj so there is ZERO double-offset!
     leaf_obj = _v18_link_bm(ctx, "Tree_Canopy", bm_leaf, loc=(0.0, 0.0, 0.0), smooth=True)
     _v18_apply_procedural_pbr(leaf_obj, "grass")
     try:
@@ -4118,13 +4839,15 @@ def _v23_create_realistic_tree(ctx, cmd_low):
 
 
 def _v23_exec_engineering_modes(ctx, area, q_clean):
-    # 1. Exploded View
+    # 1. Smart Selected-or-All Exploded View
     if q_clean in ("reset explode", "unexplode", "assemble", "collapse parts", "reset exploded"):
         return _v23_reset_explode(ctx)
+    if q_clean in ("explode all", "exploded all"):
+        return _v23_explode(ctx, 1.35, force_all=True)
     if re.match(r"^(?:explode|exploded view)(?:\s+\d+(?:\.\d+)?)?$", q_clean):
         m_f = re.search(r"(\d+(?:\.\d+)?)", q_clean)
         fac = float(m_f.group(1)) if m_f else 1.35
-        return _v23_explode(ctx, fac)
+        return _v23_explode(ctx, fac, force_all=False)
 
     # 2. Section Cut (X / Y / Z / Flip / Reset)
     if q_clean in ("reset section", "clear section", "remove section", "section off"):
@@ -4164,7 +4887,38 @@ def _v23_exec_engineering_modes(ctx, area, q_clean):
     if m_bsp:
         return _v24_build_player_control(ctx, "speed", float(m_bsp.group(1)))
 
-    # 6. Floor Plan View (Top View + Hero Horizontal Z Section Cut + Frame Hero)
+    # 6. Native Mechanical Hinges & Folding
+    if q_clean in ("toggle fold", "fold toggle", "fold unfold"):
+        return _v25_set_fold(ctx, fold_on=not _V25_HINGE_STATE["folded"])
+    if q_clean in ("fold", "fold legs", "fold table", "fold flat"):
+        return _v25_set_fold(ctx, fold_on=True, fraction=1.0)
+    if q_clean in ("unfold", "unfold legs", "unfold table", "open legs"):
+        return _v25_set_fold(ctx, fold_on=False)
+    if q_clean in ("reset hinges", "clear hinges"):
+        return _v25_reset_hinges(ctx)
+    m_fdeg = re.match(r"^fold\s+(\d+(?:\.\d+)?)$", q_clean)
+    if m_fdeg:
+        deg = max(0.0, min(90.0, float(m_fdeg.group(1))))
+        return _v25_set_fold(ctx, fold_on=(deg > 1.0), fraction=deg / 90.0)
+
+    # 7. Real Structural Stress Test Heatmap
+    if q_clean in ("clear stress", "reset stress", "stress off", "stop stress"):
+        return _v25_clear_stress_test(ctx, area)
+    if q_clean.startswith("stress test") or q_clean.startswith("kneeling test"):
+        m_kg = re.search(r"(\d+(?:\.\d+)?)", q_clean)
+        kg = float(m_kg.group(1)) if m_kg else 100.0
+        spot = "leg" if "leg" in q_clean else ("edge" if ("edge" in q_clean or "cup" in q_clean) else "center")
+        return _v25_run_stress_test(ctx, area, load_kg=kg, spot=spot)
+
+    # 8. Hollywood Gyroscope Virtual Camera (VCam)
+    if q_clean in ("vcam", "gyro camera", "virtual camera", "vcam on", "start vcam"):
+        return _v25_vcam_control(ctx, area, "enter")
+    if q_clean in ("vcam off", "exit vcam", "stop vcam"):
+        return _v25_vcam_control(ctx, area, "exit")
+    if q_clean in ("vcam rec", "record camera"):
+        return _v25_vcam_control(ctx, area, "rec_start")
+
+    # 9. Floor Plan View
     if q_clean in ("floor plan", "floor plan view", "plan view"):
         _v23_apply_section(ctx, "Z", flip=False)
         _invoke_operator("view3d.view_axis", {"type": "TOP"}, prefer_exec=True)
@@ -4178,7 +4932,7 @@ def _v23_exec_engineering_modes(ctx, area, q_clean):
             _invoke_operator("view3d.view_all", {}, prefer_exec=True)
         return True, "Floor Plan (Top + Z Cut)"
 
-    # 7. Walk Navigation Mode
+    # 10. Walk Navigation Mode
     walk_map = {
         "walk mode": "enter", "walk enter": "enter", "start walk": "enter",
         "walk exit": "exit", "exit walk": "exit", "stop walk": "exit",
@@ -4191,25 +4945,30 @@ def _v23_exec_engineering_modes(ctx, area, q_clean):
     if q_clean in walk_map:
         return _v23_walk_step(ctx, area, walk_map[q_clean])
 
-    # 8. 3D Print .STL Export
+    # 11. 3D Print .STL Export
     if q_clean in ("export stl", "3d print", "export 3d print", "save stl"):
         return _v23_export_stl(ctx)
 
-    # 9. Smart Camera Look-At-Center + Auto Camera View Switch
-    if q_clean in ("camera look at center", "frame camera", "aim camera", "point camera at center", "camera frame all"):
+    # 12. Smart Camera Aim vs Auto Camera View Switch
+    if q_clean in ("view camera center", "open camera view"):
         return _v23_camera_look_at(ctx, area=area, target_vec=None, auto_reposition=True, switch_to_cam_view=True)
+    if q_clean in ("camera look at center", "frame camera", "aim camera", "point camera at center", "camera frame all"):
+        return _v23_camera_look_at(ctx, area=area, target_vec=None, auto_reposition=True, switch_to_cam_view=False)
     m_cam_pt = re.match(r"^(?:point camera at|camera look at)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$", q_clean)
     if m_cam_pt:
         pt = (float(m_cam_pt.group(1)), float(m_cam_pt.group(2)), float(m_cam_pt.group(3)))
-        return _v23_camera_look_at(ctx, area=area, target_vec=pt, auto_reposition=False, switch_to_cam_view=True)
+        return _v23_camera_look_at(ctx, area=area, target_vec=pt, auto_reposition=False, switch_to_cam_view=False)
 
-    # 10. Realistic Procedural Multi-Branch Tree
+    # 13. Realistic Procedural Multi-Branch Tree
     if re.match(r"^(?:add|create|plant|make)\s+(?:a\s+)?(?:pine\s+|oak\s+|cypress\s+)?tree\b", q_clean):
         return _v23_create_realistic_tree(ctx, q_clean)
 
-    # 11. Full Reset All Modes (including native Local View / Isolate!)
+    # 14. Full Reset All Modes (including Perspective 3/4 view, Local View, Stress, Hinges, VCam!)
     if q_clean in ("reset views", "reset modes", "reset inspect", "reset all views"):
         _v23_stop_build_player(ctx)
+        _v25_clear_stress_test(ctx, area)
+        _v25_reset_hinges(ctx)
+        _v25_vcam_control(ctx, area, "exit")
         _v24_unisolate_all(ctx, area)
         _v23_reset_explode(ctx)
         _v23_reset_section(ctx)
@@ -4218,8 +4977,10 @@ def _v23_exec_engineering_modes(ctx, area, q_clean):
             try:
                 area.spaces.active.shading.show_xray = False
                 rv3d = getattr(area.spaces.active, "region_3d", None)
-                if rv3d is not None and getattr(rv3d, "view_perspective", "") == "CAMERA":
+                if rv3d is not None:
                     rv3d.view_perspective = "PERSP"
+                    # Restore clean 3/4 perspective angle if user was stuck in flat TOP / Floor Plan!
+                    rv3d.view_rotation = Euler((math.radians(62.0), 0.0, math.radians(38.0)), "XYZ").to_quaternion()
             except Exception:
                 pass
         _invoke_operator("view3d.view_all", {}, prefer_exec=True)
@@ -4476,6 +5237,16 @@ def _dispatch_command(cmd):
             return False
         elif kind == "build_ctrl":
             ok, label = _v24_build_player_control(ctx, cmd.get("action", "stop"), cmd.get("speed", None))
+        elif kind == "stress_test":
+            ok, label = _v25_run_stress_test(ctx, area, cmd.get("load_kg", 100.0), cmd.get("spot", "center"))
+            heavy = True
+        elif kind == "clear_stress":
+            ok, label = _v25_clear_stress_test(ctx, area)
+        elif kind == "vcam_ctrl":
+            ok, label = _v25_vcam_control(ctx, area, cmd.get("action", "exit"))
+        elif kind == "vcam_pose":
+            ok, label = _v25_vcam_pose(ctx, area, cmd.get("pitch", 0.0), cmd.get("yaw", 0.0), cmd.get("roll", 0.0), bool(cmd.get("rec", False)))
+            return False
         elif kind == "highlight_obj":
             _v24_unisolate_all(ctx, area)
             ok, label = _v18_highlight_object(ctx, area, cmd.get("obj_name", ""))
