@@ -10,7 +10,14 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
+import android.net.Uri;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
@@ -102,9 +109,13 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private TextView modeToggleBtn;
     private TextView modesMenuBtn;
     private LinearLayout modesDropdown;
+    private LinearLayout modesSubBranch;
+    private String activeBranchKey = "";
     private LinearLayout partsPane;
     private TextView partsSummaryLabel;
+    private ScrollView partsScrollView;
     private LinearLayout partsListContainer;
+    private boolean showingPartsList = false;
     private LinearLayout walkPad;
     private boolean showingModesDropdown = false;
     private boolean showingPartsPane = false;
@@ -112,16 +123,25 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private boolean explodedToggleState = false;
     private boolean batchRunningNow = false;
     private boolean partsIsolateMode = false;
-    private TextView partsModeToggleBtn;
+    private TextView partsModeHlBtn;
+    private TextView partsModeIsoBtn;
     private LinearLayout partsResizeRow;
     private TextView partsSelectedLabel;
+    private TextView partsCoordLabel;
     private TextView partsDimWLabel;
     private TextView partsDimDLabel;
     private TextView partsDimHLabel;
+    private TextView partsTabSizeBtn;
+    private TextView partsTabMoveBtn;
+    private TextView partsTabRotBtn;
+    private int partsTransformTab = 0; // 0=SIZE, 1=MOVE, 2=ROT
     private String selectedPartName = "";
     private double selectedPartW = 0.0;
     private double selectedPartD = 0.0;
     private double selectedPartH = 0.0;
+    private double selectedPartX = 0.0;
+    private double selectedPartY = 0.0;
+    private double selectedPartZ = 0.0;
     private LinearLayout buildPlayerBar;
     private TextView buildHudMainText;
     private TextView buildHudSubText;
@@ -131,19 +151,32 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private final double[] BUILD_SPEEDS = {0.25, 0.5, 1.0, 2.0, 3.0};
     private boolean buildPlayerActive = false;
     private boolean buildPlayerPaused = false;
+    private boolean buildPlayerDone = false;
     private BFWalkJoystickView walkJoystick;
+    private TextView walkSpeedBtn;
+    private int walkSpeedIdx = 1;
+    private final float[] WALK_SPEEDS = {0.35f, 0.75f, 1.35f, 2.4f};
+    private final String[] WALK_SPEED_LBLS = {"0.25x", "0.5x", "1x", "2x"};
     private float walkJoyX = 0f;
     private float walkJoyY = 0f;
     private float walkBtnZ = 0f;
     private float walkBtnYaw = 0f;
     private final Runnable walkTickTask;
-    private boolean buildPlayerDone = false;
     private LinearLayout stressBar;
     private TextView stressHudMain;
     private TextView stressHudSub;
     private TextView stressSpotBtn;
-    private double stressLoadKg = 100.0;
+    private final TextView[] stressLoadBtns = new TextView[5];
+    private final double[] stressPresetKgs = {20, 50, 100, 250, 500};
+    private double stressLoadKg = 0.0;
     private String stressSpot = "center";
+    private boolean stressActive = false;
+    private LinearLayout hingeBar;
+    private TextView hingeScopeBtn;
+    private TextView hingeKindBtn;
+    private String hingeScope = "all";
+    private String hingeKind = "auto";
+    private boolean hingeActive = false;
     private LinearLayout vcamBar;
     private TextView vcamStatusText;
     private TextView vcamRecBtn;
@@ -163,7 +196,17 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private int vcamSensIdx = 1;
     private final float[] VCAM_SENS = {0.6f, 1.0f, 1.6f};
     private long lastVcamSendMs = 0L;
-    private LinearLayout candidateStrip;
+    private float vcamDollyFwd = 0f;
+    private float vcamDollyRight = 0f;
+    private float vcamDollyUp = 0f;
+    private final Runnable vcamDollyTask;
+    private static final int REQ_PICK_IMG_FRONT = 9402;
+    private static final int REQ_PICK_IMG_SIDE = 9403;
+    private String pendingImgMode = "";
+    private String pendingImgAxis = "FRONT";
+    private String pickedFrontPng = "";
+    private String pickedFrontGrid = "";
+        private LinearLayout candidateStrip;
     private TextView statusTextView;
     private TextView dockToggleBtn;
     private TextView clipToggleBtn;
@@ -267,7 +310,21 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 if (!showingWalkPad) return;
                 if (Math.abs(walkJoyX) > 0.04f || Math.abs(walkJoyY) > 0.04f
                         || Math.abs(walkBtnZ) > 0.01f || Math.abs(walkBtnYaw) > 0.01f) {
-                    BFBlenderBridge.sendWalkVec(walkJoyX, walkJoyY, walkBtnZ, walkBtnYaw);
+                    float sp = WALK_SPEEDS[walkSpeedIdx];
+                    // Quadratic analog curve: tiny thumb pull = millimeter precision, full pull = brisk walk!
+                    float qx = Math.signum(walkJoyX) * walkJoyX * walkJoyX * sp;
+                    float qy = Math.signum(walkJoyY) * walkJoyY * walkJoyY * sp;
+                    BFBlenderBridge.sendWalkVec(qx, qy, walkBtnZ * sp, walkBtnYaw);
+                }
+                handler.postDelayed(this, 55L);
+            }
+        };
+        this.vcamDollyTask = new Runnable() {
+            @Override
+            public void run() {
+                if (!vcamActive) return;
+                if (Math.abs(vcamDollyFwd) > 0.01f || Math.abs(vcamDollyRight) > 0.01f || Math.abs(vcamDollyUp) > 0.01f) {
+                    BFBlenderBridge.sendVcamDolly(vcamDollyFwd, vcamDollyRight, vcamDollyUp);
                 }
                 handler.postDelayed(this, 55L);
             }
@@ -284,6 +341,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         buildFloatingBuildPlayerBar(rootLayout);
         buildFloatingStressBar(rootLayout);
         buildFloatingVcamBar(rootLayout);
+        buildFloatingHingeBar(rootLayout);
         SDLActivity.bfTextInputHook = this;
         initMlKitDigitalInk();
         handler.postDelayed(pollStepAcksTask, 500L);
@@ -1780,6 +1838,10 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         if (stressHudJson != null && !stressHudJson.isEmpty()) {
             updateStressHud(stressHudJson);
         }
+        String activePartJson = BFBlenderBridge.consumeActivePartJson();
+        if (activePartJson != null && !activePartJson.isEmpty()) {
+            updateActivePartHud(activePartJson);
+        }
         String st = BFBlenderBridge.consumeStatus();
         if (st != null && !st.isEmpty()) {
             if (st.startsWith("PROG|")) {
@@ -2529,92 +2591,166 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     }
 
     public boolean onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_PICK_IMG_FRONT || requestCode == REQ_PICK_IMG_SIDE) {
+            if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
+                handlePickedReferenceImage(requestCode, data.getData());
+            } else {
+                flashFeedback("Image pick cancelled", BFVoiceController.STATUS_INFO);
+            }
+            return true;
+        }
         return voiceController.onActivityResult(requestCode, resultCode, data);
     }
 
 
     // =========================================================================
-    // V24 NATIVE-SYNCED MODES DROPDOWN, DUAL-MODE PARTS INSPECTOR + LIVE RESIZE,
-    // NATIVE BUILD MODIFIER STEP PLAYER BAR & DRAGGABLE CIRCULAR WALK JOYSTICK
+    // V26 TRANSPARENT BLENDER PIE-STYLE CORNER BRANCH MENUS,
+    // UNIFIED EXPLODE + PARTS + LIVE RESIZE/MOVE/ROTATE + HAPTICS,
+    // ADAPTIVE HINGE / STRESS / BUILD / WALK / LOCKED VCAM + ZERO-AI IMAGE-3D!
     // =========================================================================
-    private void buildModesDropdownMenu(ViewGroup rootLayout) {
-        int dropW = dp(220);
-        int dropMaxH = Math.max(dp(180), Math.min(Math.round(screenH * 0.62f), dp(296)));
+    private TextView makeBranchPill(String label, String bgHex, String textHex, String strokeHex, View.OnClickListener onClick) {
+        TextView tv = makeBtn(label, bgHex, textHex, 10, 12, onClick);
+        tv.setBackground(roundedBg(bgHex, 14, strokeHex));
+        tv.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        tv.setPadding(dp(11), 0, dp(10), 0);
+        return tv;
+    }
 
+    private void triggerTactileHaptic(String kind) {
+        if (padContainer == null || kind == null || "none".equals(kind)) return;
+        try {
+            if ("bump".equals(kind)) {
+                padContainer.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            } else {
+                padContainer.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void buildModesDropdownMenu(ViewGroup rootLayout) {
+        // ZERO opaque center box: sleek transparent column of floating translucent pills along the left edge!
         modesDropdown = new LinearLayout(activity);
         modesDropdown.setOrientation(LinearLayout.VERTICAL);
-        modesDropdown.setBackground(roundedBg("#F50F172A", 10, "#38BDF8"));
-        modesDropdown.setPadding(dp(6), dp(5), dp(6), dp(5));
+        modesDropdown.setBackgroundColor(Color.TRANSPARENT);
         modesDropdown.setVisibility(View.GONE);
-        modesDropdown.setClickable(true);
+        modesDropdown.setClickable(false);
         modesDropdown.setFocusable(false);
 
-        LinearLayout hdr = new LinearLayout(activity);
-        hdr.setOrientation(LinearLayout.HORIZONTAL);
-        hdr.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(24));
-        hLp.bottomMargin = dp(4);
+        modesSubBranch = new LinearLayout(activity);
+        modesSubBranch.setOrientation(LinearLayout.VERTICAL);
+        modesSubBranch.setBackgroundColor(Color.TRANSPARENT);
+        modesSubBranch.setVisibility(View.GONE);
+        modesSubBranch.setClickable(false);
+        modesSubBranch.setFocusable(false);
 
-        TextView title = new TextView(activity);
-        title.setText("3D MODES (V25 STUDIO)");
-        title.setTextColor(Color.parseColor("#7DD3FC"));
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setIncludeFontPadding(false);
-        hdr.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        RelativeLayout.LayoutParams dLp = new RelativeLayout.LayoutParams(dp(168), ViewGroup.LayoutParams.WRAP_CONTENT);
+        dLp.leftMargin = dp(58);
+        dLp.topMargin = dp(24);
+        rootLayout.addView(modesDropdown, dLp);
 
-        TextView closeDrop = makeBtn("×", "#334155", "#FFFFFF", 11, 13, v -> showModesDropdown(false));
-        addFixed(hdr, closeDrop, dp(24), dp(22), 0);
-        modesDropdown.addView(hdr, hLp);
+        RelativeLayout.LayoutParams sLp = new RelativeLayout.LayoutParams(dp(178), ViewGroup.LayoutParams.WRAP_CONTENT);
+        sLp.leftMargin = dp(232);
+        sLp.topMargin = dp(24);
+        rootLayout.addView(modesSubBranch, sLp);
 
-        ScrollView sv = new ScrollView(activity);
-        sv.setVerticalScrollBarEnabled(true);
-        sv.setFocusable(false);
-        LinearLayout list = new LinearLayout(activity);
-        list.setOrientation(LinearLayout.VERTICAL);
+        rebuildModesMainColumn();
+    }
 
-        final String[][] items = {
-            {"Explode / Assemble",     "TOGGLE_EXPLODE", "#1E3A5F"},
-            {"Fold / Unfold Hinges",   "CMD:toggle fold", "#1E40AF"},
-            {"Stress Test (Heatmap)",  "OPEN_STRESS",    "#9A3412"},
-            {"Gyro VCam (Hollywood)",  "OPEN_VCAM",      "#6D28D9"},
-            {"Parts & Measurements",   "OPEN_PARTS",     "#0F4C5C"},
-            {"Play Build Steps",       "PLAY_BUILD",     "#14532D"},
-            {"Walk Mode (Joystick)",   "OPEN_WALK",      "#3B2F63"},
-            {"Section Cut X",          "CMD:section x",  "#1E293B"},
-            {"Section Cut Y",          "CMD:section y",  "#1E293B"},
-            {"Section Cut Z",          "CMD:section z",  "#1E293B"},
-            {"Flip Section Side",      "CMD:flip section", "#1E293B"},
-            {"Transparent (X-Ray)",    "CMD:transparent view", "#1E293B"},
-            {"Floor Plan View",        "CMD:floor plan", "#1E293B"},
-            {"Camera View (Center)",   "CMD:view camera center", "#1E293B"},
-            {"Export 3D Print (.STL)", "CMD:export stl", "#7C2D12"},
-            {"Reset All Modes",        "RESET_ALL",      "#5C2626"},
+    private void rebuildModesMainColumn() {
+        if (modesDropdown == null) return;
+        modesDropdown.removeAllViews();
+
+        final Object[][] cats = {
+            { (showingPartsPane || explodedToggleState) ? "● Explode & Parts" : "Explode & Parts", "OPEN_UNIFIED", (showingPartsPane || explodedToggleState) },
+            { "Cut & View  ▸",   "BRANCH:cut",  "cut".equals(activeBranchKey) },
+            { (hingeActive || stressActive || buildPlayerActive || showingWalkPad || vcamActive) ? "● Simulate  ▸" : "Simulate  ▸", "BRANCH:sim", "sim".equals(activeBranchKey) || hingeActive || stressActive || buildPlayerActive || showingWalkPad || vcamActive },
+            { "Image → 3D  ▸",   "BRANCH:img",  "img".equals(activeBranchKey) },
+            { "Export .STL",     "CMD:export stl", false },
+            { "Reset All",       "RESET_ALL", false },
         };
+
+        for (int i = 0; i < cats.length; i++) {
+            final String lbl = (String) cats[i][0];
+            final String act = (String) cats[i][1];
+            final boolean isOn = Boolean.TRUE.equals(cats[i][2]);
+            String bg = isOn ? "#D90E7490" : "#C40F172A";
+            String stroke = isOn ? "#38BDF8" : "#475569";
+            String txt = isOn ? "#FFFFFF" : "#E2E8F0";
+            if ("RESET_ALL".equals(act)) {
+                stroke = "#EF4444";
+                txt = "#FECACA";
+            }
+            TextView pill = makeBranchPill(lbl, bg, txt, stroke, v -> handleModeDropdownAction(act));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30));
+            lp.bottomMargin = dp(4);
+            modesDropdown.addView(pill, lp);
+        }
+    }
+
+    private void openModeSubBranch(String key) {
+        if (modesSubBranch == null) return;
+        if (key != null && key.equals(activeBranchKey) && modesSubBranch.getVisibility() == View.VISIBLE) {
+            activeBranchKey = "";
+            modesSubBranch.setVisibility(View.GONE);
+            rebuildModesMainColumn();
+            return;
+        }
+        activeBranchKey = key != null ? key : "";
+        modesSubBranch.removeAllViews();
+        rebuildModesMainColumn();
+
+        String[][] items;
+        if ("cut".equals(activeBranchKey)) {
+            items = new String[][]{
+                {"Adaptive Floor Plan", "CMD:floor plan"},
+                {"Section Cut X",       "CMD:section x"},
+                {"Section Cut Y",       "CMD:section y"},
+                {"Section Cut Z",       "CMD:section z"},
+                {"Flip Cut Side",       "CMD:flip section"},
+                {"Clear Glass X-Ray",   "CMD:transparent view"},
+                {"Camera View",         "CMD:view camera center"},
+            };
+        } else if ("sim".equals(activeBranchKey)) {
+            items = new String[][]{
+                {hingeActive ? "● Adaptive Hinges" : "Adaptive Hinges", "OPEN_HINGE"},
+                {stressActive ? "● Stress Test" : "Stress Test (Adaptive)", "OPEN_STRESS"},
+                {buildPlayerActive ? "● Build Player" : "Build Step Player", "PLAY_BUILD"},
+                {showingWalkPad ? "● Walk Joystick" : "Walk Joystick", "OPEN_WALK"},
+                {vcamActive ? "● Gyro VCam" : "Gyro VCam (Locked)", "OPEN_VCAM"},
+            };
+        } else if ("img".equals(activeBranchKey)) {
+            items = new String[][]{
+                {"Ref Plane (Front)",   "IMG:ref_plane:FRONT"},
+                {"Ref Plane (Side)",    "IMG:ref_plane:SIDE"},
+                {"Auto-Trace GP + 3D",  "IMG:trace_gp:FRONT"},
+                {"3D Relief / Emboss",  "IMG:relief:FRONT"},
+                {"360° Lathe Spin",     "IMG:lathe:FRONT"},
+                {"2-View Carve (F+S)",  "IMG:carve_2view:FRONT"},
+            };
+        } else {
+            modesSubBranch.setVisibility(View.GONE);
+            return;
+        }
 
         for (int i = 0; i < items.length; i++) {
             final String lbl = items[i][0];
-            final String action = items[i][1];
-            final String bg = items[i][2];
-            TextView rowBtn = makeBtn(lbl, bg, "#F8FAFC", 10, 12, v -> handleModeDropdownAction(action));
-            rowBtn.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-            rowBtn.setPadding(dp(9), 0, dp(8), 0);
-            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(30));
-            rLp.bottomMargin = dp(4);
-            list.addView(rowBtn, rLp);
+            final String act = items[i][1];
+            boolean on = lbl.startsWith("●");
+            TextView pill = makeBranchPill(lbl, on ? "#D915803D" : "#C80F172A", "#F8FAFC", on ? "#4ADE80" : "#38BDF8", v -> handleModeDropdownAction(act));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(29));
+            lp.bottomMargin = dp(4);
+            modesSubBranch.addView(pill, lp);
         }
 
-        sv.addView(list, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        modesDropdown.addView(sv, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        RelativeLayout.LayoutParams dLp = new RelativeLayout.LayoutParams(dropW, dropMaxH);
-        dLp.leftMargin = dp(60);
-        dLp.topMargin = dp(24);
-        rootLayout.addView(modesDropdown, dLp);
+        RelativeLayout.LayoutParams mLp = (RelativeLayout.LayoutParams) modesDropdown.getLayoutParams();
+        RelativeLayout.LayoutParams sLp = (RelativeLayout.LayoutParams) modesSubBranch.getLayoutParams();
+        if (mLp != null && sLp != null) {
+            sLp.topMargin = mLp.topMargin;
+            modesSubBranch.setLayoutParams(sLp);
+        }
+        modesSubBranch.setVisibility(View.VISIBLE);
+        modesSubBranch.bringToFront();
     }
 
     private void toggleModesDropdown() {
@@ -2625,6 +2761,9 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         showingModesDropdown = show;
         if (modesDropdown == null) return;
         if (show) {
+            activeBranchKey = "";
+            if (modesSubBranch != null) modesSubBranch.setVisibility(View.GONE);
+            rebuildModesMainColumn();
             RelativeLayout.LayoutParams dLp = (RelativeLayout.LayoutParams) modesDropdown.getLayoutParams();
             if (dLp != null) {
                 int padH = dp(220);
@@ -2634,9 +2773,8 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 if (dockedAtTop) {
                     dLp.topMargin = dp(68);
                 } else {
-                    int topAvail = Math.max(dp(120), screenH - padH - dp(12));
-                    dLp.height = Math.min(dp(296), topAvail);
-                    dLp.topMargin = Math.max(dp(6), screenH - padH - dLp.height - dp(6));
+                    int colH = dp(210);
+                    dLp.topMargin = Math.max(dp(8), screenH - padH - colH - dp(8));
                 }
                 modesDropdown.setLayoutParams(dLp);
             }
@@ -2647,7 +2785,9 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 modesMenuBtn.setBackground(roundedBg("#2563EB", 7, "#93C5FD"));
             }
         } else {
+            activeBranchKey = "";
             modesDropdown.setVisibility(View.GONE);
+            if (modesSubBranch != null) modesSubBranch.setVisibility(View.GONE);
             if (modesMenuBtn != null) {
                 modesMenuBtn.setText("▾");
                 modesMenuBtn.setBackground(roundedBg("#1E3A5F", 7, "#475569"));
@@ -2668,16 +2808,23 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     }
 
     private void handleModeDropdownAction(String action) {
-        showModesDropdown(false);
-        if ("TOGGLE_EXPLODE".equals(action)) {
-            explodedToggleState = !explodedToggleState;
-            sendDirectBridgeModeCmd(explodedToggleState ? "explode" : "reset explode");
+        if (action == null) return;
+        if (action.startsWith("BRANCH:")) {
+            openModeSubBranch(action.substring(7));
             return;
         }
-        if ("OPEN_PARTS".equals(action)) {
+        showModesDropdown(false);
+        if ("OPEN_UNIFIED".equals(action)) {
+            setPadVisible(false);
             showPartsPane(true);
             BFBlenderBridge.sendRequestPartsReport();
-            flashFeedback("Reading parts & sizes...", BFVoiceController.STATUS_INFO);
+            return;
+        }
+        if ("OPEN_HINGE".equals(action)) {
+            setPadVisible(false);
+            hingeActive = true;
+            showHingeBar(true);
+            BFBlenderBridge.sendHingeControl("toggle", hingeScope, hingeKind);
             return;
         }
         if ("PLAY_BUILD".equals(action)) {
@@ -2694,8 +2841,10 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         }
         if ("OPEN_STRESS".equals(action)) {
             setPadVisible(false);
+            stressActive = true;
+            stressLoadKg = 0.0; // Let Blender adaptively pick optimal starting test load for this slab!
             showStressBar(true);
-            BFBlenderBridge.sendStressTest(stressLoadKg, stressSpot);
+            BFBlenderBridge.sendStressTest(0.0, stressSpot);
             return;
         }
         if ("OPEN_VCAM".equals(action)) {
@@ -2703,12 +2852,25 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             startGyroVcam();
             return;
         }
+        if (action.startsWith("IMG:")) {
+            String[] ps = action.split(":");
+            pendingImgMode = ps.length > 1 ? ps[1] : "ref_plane";
+            pendingImgAxis = ps.length > 2 ? ps[2] : "FRONT";
+            pickedFrontPng = "";
+            pickedFrontGrid = "";
+            launchGalleryImagePicker(REQ_PICK_IMG_FRONT, "carve_2view".equals(pendingImgMode)
+                ? "Pick FRONT Reference Photo..." : "Pick Reference Photo...");
+            return;
+        }
         if ("RESET_ALL".equals(action)) {
             explodedToggleState = false;
+            stressActive = false;
+            hingeActive = false;
             showWalkPad(false);
             showPartsPane(false);
             showBuildPlayerBar(false);
             showStressBar(false);
+            showHingeBar(false);
             stopGyroVcam(false);
             sendDirectBridgeModeCmd("reset views");
             return;
@@ -2718,65 +2880,140 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         }
     }
 
+    // =========================================================================
+    // ANDROID GALLERY PICKER + ADAPTIVE PIXEL GRID EXPORTER (ZERO-AI IMAGE-3D)
+    // =========================================================================
+    private void launchGalleryImagePicker(int reqCode, String toastMsg) {
+        try {
+            flashFeedback(toastMsg, BFVoiceController.STATUS_INFO);
+            Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+            pick.setType("image/*");
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            activity.startActivityForResult(Intent.createChooser(pick, toastMsg), reqCode);
+        } catch (Throwable t) {
+            Log.e(TAG, "Image picker failed", t);
+            flashFeedback("Gallery picker error", BFVoiceController.STATUS_ERR);
+        }
+    }
+
+    private void handlePickedReferenceImage(final int reqCode, final Uri uri) {
+        new Thread(() -> {
+            try {
+                File dir = BFBlenderBridge.getCacheDir();
+                if (dir == null) dir = activity.getCacheDir();
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                try (InputStream is1 = activity.getContentResolver().openInputStream(uri)) {
+                    BitmapFactory.decodeStream(is1, null, bounds);
+                }
+                int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
+                int sample = 1;
+                while ((maxDim / sample) > 1024) sample *= 2;
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inSampleSize = sample;
+                Bitmap bmp;
+                try (InputStream is2 = activity.getContentResolver().openInputStream(uri)) {
+                    bmp = BitmapFactory.decodeStream(is2, null, opts);
+                }
+                if (bmp == null) {
+                    flashFeedback("Could not decode image", BFVoiceController.STATUS_ERR);
+                    return;
+                }
+                boolean isSide = (reqCode == REQ_PICK_IMG_SIDE);
+                File pngFile = new File(dir, isSide ? "bf_ref_side.png" : "bf_ref_front.png");
+                try (FileOutputStream fos = new FileOutputStream(pngFile)) {
+                    bmp.compress(Bitmap.CompressFormat.PNG, 92, fos);
+                }
+
+                // Export compact adaptive grayscale grid (max 88px on longest side) for blazing-fast Otsu/Sobel/Relief/Lathe!
+                int bw = bmp.getWidth();
+                int bh = bmp.getHeight();
+                float scale = 88.0f / Math.max(1, Math.max(bw, bh));
+                int gw = Math.max(8, Math.round(bw * scale));
+                int gh = Math.max(8, Math.round(bh * scale));
+                Bitmap small = Bitmap.createScaledBitmap(bmp, gw, gh, true);
+                int[] px = new int[gw * gh];
+                small.getPixels(px, 0, gw, 0, 0, gw, gh);
+                StringBuilder sb = new StringBuilder(gw * gh * 4 + 48);
+                sb.append("{\"w\":").append(gw).append(",\"h\":").append(gh).append(",\"gray\":[");
+                for (int i = 0; i < px.length; i++) {
+                    int c = px[i];
+                    int r = (c >> 16) & 0xFF;
+                    int g = (c >> 8) & 0xFF;
+                    int b = c & 0xFF;
+                    int gray = (r * 77 + g * 150 + b * 29) >> 8;
+                    if (i > 0) sb.append(',');
+                    sb.append(gray);
+                }
+                sb.append("]}");
+                File gridFile = new File(dir, isSide ? "bf_img_side_grid.json" : "bf_img_front_grid.json");
+                try (FileOutputStream gf = new FileOutputStream(gridFile)) {
+                    gf.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                if (small != bmp) small.recycle();
+                bmp.recycle();
+
+                if (!isSide) {
+                    pickedFrontPng = pngFile.getAbsolutePath();
+                    pickedFrontGrid = gridFile.getAbsolutePath();
+                    if ("carve_2view".equals(pendingImgMode)) {
+                        handler.post(() -> launchGalleryImagePicker(REQ_PICK_IMG_SIDE, "Now pick SIDE Photo (2/2)..."));
+                        return;
+                    }
+                    BFBlenderBridge.sendImage3D(pendingImgMode, pickedFrontPng, "", pickedFrontGrid, "", pendingImgAxis);
+                    flashFeedback("Building 3D from Image (" + pendingImgMode + ")...", BFVoiceController.STATUS_INFO);
+                } else {
+                    BFBlenderBridge.sendImage3D("carve_2view", pickedFrontPng, pngFile.getAbsolutePath(), pickedFrontGrid, gridFile.getAbsolutePath(), "FRONT");
+                    flashFeedback("Carving 2-View 3D Solid...", BFVoiceController.STATUS_INFO);
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "Image processing error", t);
+                flashFeedback("Image load failed", BFVoiceController.STATUS_ERR);
+            }
+        }).start();
+    }
+
+    // =========================================================================
+    // UNIFIED EXPLODE + PARTS + LIVE RESIZE / MOVE / ROTATE CORNER BRANCH!
+    // =========================================================================
     private void buildFloatingPartsPopup(ViewGroup rootLayout) {
-        int popW = Math.max(dp(330), Math.min(Math.round(screenW * 0.62f), dp(530)));
-        int popH = Math.max(dp(180), Math.min(Math.round(screenH * 0.62f), dp(310)));
+        int popW = Math.max(dp(260), Math.min(Math.round(screenW * 0.44f), dp(355)));
 
         partsPane = new LinearLayout(activity);
         partsPane.setOrientation(LinearLayout.VERTICAL);
-        partsPane.setBackground(roundedBg("#F2111827", 12, "#22D3EE"));
-        partsPane.setPadding(dp(8), dp(6), dp(8), dp(6));
+        partsPane.setBackground(roundedBg("#BA0F172A", 12, "#38BDF8"));
+        partsPane.setPadding(dp(7), dp(5), dp(7), dp(6));
         partsPane.setVisibility(View.GONE);
         partsPane.setClickable(true);
         partsPane.setFocusable(false);
 
+        // Draggable compact top handle
         LinearLayout hdr = new LinearLayout(activity);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
-        hdr.setBackground(roundedBg("#1E293B", 8, "#334155"));
-        hdr.setPadding(dp(8), dp(3), dp(5), dp(3));
-        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(32));
-        hLp.bottomMargin = dp(5);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(26));
+        hLp.bottomMargin = dp(4);
 
         partsSummaryLabel = new TextView(activity);
-        partsSummaryLabel.setText("☰  PARTS & SIZES");
+        partsSummaryLabel.setText("☰ EXPLODE & PARTS");
         partsSummaryLabel.setTextColor(Color.parseColor("#67E8F9"));
-        partsSummaryLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        partsSummaryLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         partsSummaryLabel.setTypeface(Typeface.DEFAULT_BOLD);
         partsSummaryLabel.setIncludeFontPadding(false);
         partsSummaryLabel.setSingleLine(true);
         hdr.addView(partsSummaryLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        partsModeToggleBtn = makeBtn("HIGHLIGHT", "#0E7490", "#FFFFFF", 9, 11, v -> {
-            partsIsolateMode = !partsIsolateMode;
-            partsModeToggleBtn.setText(partsIsolateMode ? "ISOLATE" : "HIGHLIGHT");
-            partsModeToggleBtn.setBackground(roundedBg(partsIsolateMode ? "#7C3AED" : "#0E7490", 7, "#A5F3FC"));
-            if (selectedPartName != null && !selectedPartName.isEmpty()) {
-                if (partsIsolateMode) {
-                    BFBlenderBridge.sendIsolateObject(selectedPartName);
-                    flashFeedback("Isolated: " + selectedPartName, BFVoiceController.STATUS_OK);
-                } else {
-                    BFBlenderBridge.sendUnisolateAll();
-                    BFBlenderBridge.sendHighlightObject(selectedPartName);
-                    flashFeedback("Highlighted: " + selectedPartName, BFVoiceController.STATUS_OK);
-                }
-            } else {
-                if (!partsIsolateMode) BFBlenderBridge.sendUnisolateAll();
-                flashFeedback(partsIsolateMode ? "Isolate Mode — tap any part" : "Highlight Mode — tap any part", BFVoiceController.STATUS_INFO);
+        TextView listToggleBtn = makeBtn("LIST", "#1E293B", "#93C5FD", 9, 11, v -> {
+            showingPartsList = !showingPartsList;
+            if (partsScrollView != null) {
+                partsScrollView.setVisibility(showingPartsList ? View.VISIBLE : View.GONE);
             }
+            if (showingPartsList) BFBlenderBridge.sendRequestPartsReport();
+            layoutFloatingPartsAbovePad();
         });
-        TextView showAllBtn = makeBtn("ALL", "#334155", "#E2E8F0", 9, 11, v -> {
-            BFBlenderBridge.sendUnisolateAll();
-            BFBlenderBridge.sendClearHighlight();
-            flashFeedback("All parts visible", BFVoiceController.STATUS_INFO);
-        });
-        TextView refBtn = makeBtn("↻", "#1E3A5F", "#93C5FD", 12, 15, v -> BFBlenderBridge.sendRequestPartsReport());
-        TextView clsBtn = makeBtn("×", "#334155", "#FFFFFF", 13, 16, v -> showPartsPane(false));
-        addFixed(hdr, partsModeToggleBtn, dp(68), dp(27), dp(4));
-        addFixed(hdr, showAllBtn, dp(38), dp(27), dp(4));
-        addFixed(hdr, refBtn, dp(30), dp(27), dp(4));
-        addFixed(hdr, clsBtn, dp(30), dp(27), 0);
+        TextView clsBtn = makeBtn("×", "#334155", "#FFFFFF", 12, 15, v -> showPartsPane(false));
+        addFixed(hdr, listToggleBtn, dp(42), dp(23), dp(4));
+        addFixed(hdr, clsBtn, dp(26), dp(23), 0);
         partsPane.addView(hdr, hLp);
 
         hdr.setOnTouchListener(new View.OnTouchListener() {
@@ -2787,14 +3024,14 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 RelativeLayout.LayoutParams cur = (RelativeLayout.LayoutParams) partsPane.getLayoutParams();
                 switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        downRawX = event.getRawX();
-                        downRawY = event.getRawY();
-                        startLeft = cur.leftMargin;
-                        startTop = cur.topMargin;
+                        downRawX = event.getRawX(); downRawY = event.getRawY();
+                        startLeft = cur.leftMargin; startTop = cur.topMargin;
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        cur.leftMargin = Math.max(dp(4), Math.min(Math.round(startLeft + (event.getRawX() - downRawX)), screenW - cur.width - dp(4)));
-                        cur.topMargin = Math.max(dp(4), Math.min(Math.round(startTop + (event.getRawY() - downRawY)), screenH - cur.height - dp(4)));
+                        int curW = Math.max(dp(240), partsPane.getWidth());
+                        int curH = Math.max(dp(120), partsPane.getHeight());
+                        cur.leftMargin = Math.max(dp(4), Math.min(Math.round(startLeft + (event.getRawX() - downRawX)), screenW - curW - dp(4)));
+                        cur.topMargin = Math.max(dp(4), Math.min(Math.round(startTop + (event.getRawY() - downRawY)), screenH - curH - dp(4)));
                         partsPane.setLayoutParams(cur);
                         return true;
                 }
@@ -2802,27 +3039,41 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             }
         });
 
-        ScrollView sv = new ScrollView(activity);
-        sv.setVerticalScrollBarEnabled(true);
-        sv.setFocusable(false);
-        partsListContainer = new LinearLayout(activity);
-        partsListContainer.setOrientation(LinearLayout.VERTICAL);
-        sv.addView(partsListContainer, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        partsPane.addView(sv, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        // Row 1: Unified Collision-Aware Explode / All / Assemble
+        LinearLayout expRow = new LinearLayout(activity);
+        expRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams erLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(27));
+        erLp.bottomMargin = dp(4);
 
-        // Live Native Resize Strip (W / D / H in mm synced directly with Blender obj.dimensions!)
+        TextView expSelBtn = makeBtn("EXPLODE", "#1E3A5F", "#7DD3FC", 9, 11, v -> {
+            explodedToggleState = true;
+            BFBlenderBridge.sendExplodeCmd("selected", 1.35);
+        });
+        TextView expAllBtn = makeBtn("EXP ALL", "#1E293B", "#E2E8F0", 9, 11, v -> {
+            explodedToggleState = true;
+            BFBlenderBridge.sendExplodeCmd("all", 1.35);
+        });
+        TextView asmBtn = makeBtn("ASSEMBLE", "#14532D", "#86EFAC", 9, 11, v -> {
+            explodedToggleState = false;
+            BFBlenderBridge.sendExplodeCmd("reset", 1.0);
+        });
+        expRow.addView(expSelBtn, new LinearLayout.LayoutParams(0, dp(26), 1f));
+        LinearLayout.LayoutParams eaLp = new LinearLayout.LayoutParams(0, dp(26), 1f);
+        eaLp.leftMargin = dp(4); eaLp.rightMargin = dp(4);
+        expRow.addView(expAllBtn, eaLp);
+        expRow.addView(asmBtn, new LinearLayout.LayoutParams(0, dp(26), 1f));
+        partsPane.addView(expRow, erLp);
+
+        // Row 2: Active Part Info + Highlight / Isolate / All + Live SIZE / MOVE / ROT!
         partsResizeRow = new LinearLayout(activity);
         partsResizeRow.setOrientation(LinearLayout.VERTICAL);
-        partsResizeRow.setBackground(roundedBg("#0F2942", 8, "#38BDF8"));
+        partsResizeRow.setBackground(roundedBg("#AA0B1626", 8, "#334155"));
         partsResizeRow.setPadding(dp(6), dp(4), dp(6), dp(4));
-        partsResizeRow.setVisibility(View.GONE);
-        LinearLayout.LayoutParams rrLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rrLp.topMargin = dp(5);
+        LinearLayout.LayoutParams rrLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rrLp.bottomMargin = dp(4);
 
         partsSelectedLabel = new TextView(activity);
+        partsSelectedLabel.setText("Tap any part in 3D view or LIST...");
         partsSelectedLabel.setTextColor(Color.parseColor("#7DD3FC"));
         partsSelectedLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         partsSelectedLabel.setTypeface(Typeface.DEFAULT_BOLD);
@@ -2830,75 +3081,190 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         partsSelectedLabel.setSingleLine(true);
         partsResizeRow.addView(partsSelectedLabel);
 
+        partsCoordLabel = new TextView(activity);
+        partsCoordLabel.setText("Size: -- mm  •  Pos: -- m");
+        partsCoordLabel.setTextColor(Color.parseColor("#CBD5E1"));
+        partsCoordLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        partsCoordLabel.setIncludeFontPadding(false);
+        partsCoordLabel.setSingleLine(true);
+        partsResizeRow.addView(partsCoordLabel);
+
+        LinearLayout hlRow = new LinearLayout(activity);
+        hlRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams hlLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(25));
+        hlLp.topMargin = dp(4); hlLp.bottomMargin = dp(4);
+
+        partsModeHlBtn = makeBtn("HIGHLIGHT", "#0E7490", "#FFFFFF", 9, 11, v -> {
+            partsIsolateMode = false;
+            if (!selectedPartName.isEmpty()) {
+                BFBlenderBridge.sendUnisolateAll();
+                BFBlenderBridge.sendHighlightObject(selectedPartName);
+            }
+            flashFeedback("Highlight: " + selectedPartName, BFVoiceController.STATUS_OK);
+        });
+        partsModeIsoBtn = makeBtn("ISOLATE", "#5B21B6", "#FFFFFF", 9, 11, v -> {
+            partsIsolateMode = true;
+            if (!selectedPartName.isEmpty()) {
+                BFBlenderBridge.sendIsolateObject(selectedPartName);
+            }
+            flashFeedback("Isolated: " + selectedPartName, BFVoiceController.STATUS_OK);
+        });
+        TextView showAllBtn = makeBtn("SHOW ALL", "#334155", "#E2E8F0", 9, 11, v -> {
+            partsIsolateMode = false;
+            BFBlenderBridge.sendUnisolateAll();
+            BFBlenderBridge.sendClearHighlight();
+            flashFeedback("All parts visible", BFVoiceController.STATUS_INFO);
+        });
+        hlRow.addView(partsModeHlBtn, new LinearLayout.LayoutParams(0, dp(24), 1f));
+        LinearLayout.LayoutParams isoLp = new LinearLayout.LayoutParams(0, dp(24), 1f);
+        isoLp.leftMargin = dp(4); isoLp.rightMargin = dp(4);
+        hlRow.addView(partsModeIsoBtn, isoLp);
+        hlRow.addView(showAllBtn, new LinearLayout.LayoutParams(0, dp(24), 1f));
+        partsResizeRow.addView(hlRow, hlLp);
+
+        // Mode selector: SIZE | MOVE | ROT
+        LinearLayout tabRow = new LinearLayout(activity);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(23));
+        trLp.bottomMargin = dp(3);
+
+        partsTabSizeBtn = makeBtn("SIZE (mm)", "#2563EB", "#FFFFFF", 8, 10, v -> setPartsTransformTab(0));
+        partsTabMoveBtn = makeBtn("MOVE (X/Y/Z)", "#1E293B", "#CBD5E1", 8, 10, v -> setPartsTransformTab(1));
+        partsTabRotBtn = makeBtn("ROT (deg)", "#1E293B", "#CBD5E1", 8, 10, v -> setPartsTransformTab(2));
+        tabRow.addView(partsTabSizeBtn, new LinearLayout.LayoutParams(0, dp(22), 1f));
+        LinearLayout.LayoutParams mvLp = new LinearLayout.LayoutParams(0, dp(22), 1f);
+        mvLp.leftMargin = dp(3); mvLp.rightMargin = dp(3);
+        tabRow.addView(partsTabMoveBtn, mvLp);
+        tabRow.addView(partsTabRotBtn, new LinearLayout.LayoutParams(0, dp(22), 1f));
+        partsResizeRow.addView(tabRow, trLp);
+
+        // Axis Nudge Row (drives SIZE, MOVE, or ROT depending on active tab!)
         LinearLayout dimsRow = new LinearLayout(activity);
         dimsRow.setOrientation(LinearLayout.HORIZONTAL);
         dimsRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams drLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(28));
-        drLp.topMargin = dp(3);
+        LinearLayout.LayoutParams drLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(26));
 
-        partsDimWLabel = makeBtn("W:0", "#0F172A", "#F8FAFC", 9, 11, null);
-        partsDimDLabel = makeBtn("D:0", "#0F172A", "#F8FAFC", 9, 11, null);
-        partsDimHLabel = makeBtn("H:0", "#0F172A", "#F8FAFC", 9, 11, null);
+        partsDimWLabel = makeBtn("W:0", "#0F172A", "#F8FAFC", 8, 10, null);
+        partsDimDLabel = makeBtn("D:0", "#0F172A", "#F8FAFC", 8, 10, null);
+        partsDimHLabel = makeBtn("H:0", "#0F172A", "#F8FAFC", 8, 10, null);
 
-        addFixed(dimsRow, makeBtn("-W", "#334155", "#FCA5A5", 9, 11, v -> nudgeSelectedPartDim(0, -1)), dp(28), dp(26), dp(2));
-        dimsRow.addView(partsDimWLabel, new LinearLayout.LayoutParams(0, dp(26), 1f));
-        addFixed(dimsRow, makeBtn("+W", "#1E3A5F", "#86EFAC", 9, 11, v -> nudgeSelectedPartDim(0, 1)), dp(28), dp(26), dp(5));
+        addFixed(dimsRow, makeBtn("-", "#334155", "#FCA5A5", 11, 13, v -> nudgeSelectedPartAxis(0, -1)), dp(24), dp(25), dp(2));
+        dimsRow.addView(partsDimWLabel, new LinearLayout.LayoutParams(0, dp(25), 1f));
+        addFixed(dimsRow, makeBtn("+", "#1E3A5F", "#86EFAC", 11, 13, v -> nudgeSelectedPartAxis(0, 1)), dp(24), dp(25), dp(4));
 
-        addFixed(dimsRow, makeBtn("-D", "#334155", "#FCA5A5", 9, 11, v -> nudgeSelectedPartDim(1, -1)), dp(28), dp(26), dp(2));
-        dimsRow.addView(partsDimDLabel, new LinearLayout.LayoutParams(0, dp(26), 1f));
-        addFixed(dimsRow, makeBtn("+D", "#1E3A5F", "#86EFAC", 9, 11, v -> nudgeSelectedPartDim(1, 1)), dp(28), dp(26), dp(5));
+        addFixed(dimsRow, makeBtn("-", "#334155", "#FCA5A5", 11, 13, v -> nudgeSelectedPartAxis(1, -1)), dp(24), dp(25), dp(2));
+        dimsRow.addView(partsDimDLabel, new LinearLayout.LayoutParams(0, dp(25), 1f));
+        addFixed(dimsRow, makeBtn("+", "#1E3A5F", "#86EFAC", 11, 13, v -> nudgeSelectedPartAxis(1, 1)), dp(24), dp(25), dp(4));
 
-        addFixed(dimsRow, makeBtn("-H", "#334155", "#FCA5A5", 9, 11, v -> nudgeSelectedPartDim(2, -1)), dp(28), dp(26), dp(2));
-        dimsRow.addView(partsDimHLabel, new LinearLayout.LayoutParams(0, dp(26), 1f));
-        addFixed(dimsRow, makeBtn("+H", "#1E3A5F", "#86EFAC", 9, 11, v -> nudgeSelectedPartDim(2, 1)), dp(28), dp(26), 0);
+        addFixed(dimsRow, makeBtn("-", "#334155", "#FCA5A5", 11, 13, v -> nudgeSelectedPartAxis(2, -1)), dp(24), dp(25), dp(2));
+        dimsRow.addView(partsDimHLabel, new LinearLayout.LayoutParams(0, dp(25), 1f));
+        addFixed(dimsRow, makeBtn("+", "#1E3A5F", "#86EFAC", 11, 13, v -> nudgeSelectedPartAxis(2, 1)), dp(24), dp(25), 0);
 
         partsResizeRow.addView(dimsRow, drLp);
         partsPane.addView(partsResizeRow, rrLp);
 
-        RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(popW, popH);
-        lp.leftMargin = Math.max(dp(64), (screenW - popW) / 2);
-        lp.topMargin = dp(8);
+        // Collapsible Parts List (collapsed by default so 3D viewport stays 100% open!)
+        partsScrollView = new ScrollView(activity);
+        partsScrollView.setVerticalScrollBarEnabled(true);
+        partsScrollView.setFocusable(false);
+        partsScrollView.setVisibility(View.GONE);
+        partsListContainer = new LinearLayout(activity);
+        partsListContainer.setOrientation(LinearLayout.VERTICAL);
+        partsScrollView.addView(partsListContainer, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        partsPane.addView(partsScrollView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(135)));
+
+        // Docked cleanly to Left-Top corner so center viewport stays completely open!
+        RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(popW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(10);
+        lp.topMargin = dp(34);
         rootLayout.addView(partsPane, lp);
     }
 
-    private void nudgeSelectedPartDim(int axisIdx, int dir) {
-        if (selectedPartName == null || selectedPartName.isEmpty()) return;
-        double cur = (axisIdx == 0) ? selectedPartW : (axisIdx == 1 ? selectedPartD : selectedPartH);
-        double step = cur >= 500.0 ? 50.0 : (cur >= 100.0 ? 20.0 : 5.0);
-        double next = Math.max(5.0, cur + dir * step);
-        if (axisIdx == 0) selectedPartW = next;
-        else if (axisIdx == 1) selectedPartD = next;
-        else selectedPartH = next;
+    private void setPartsTransformTab(int tab) {
+        partsTransformTab = tab;
+        if (partsTabSizeBtn != null) partsTabSizeBtn.setBackground(roundedBg(tab == 0 ? "#2563EB" : "#1E293B", 7, "#475569"));
+        if (partsTabMoveBtn != null) partsTabMoveBtn.setBackground(roundedBg(tab == 1 ? "#2563EB" : "#1E293B", 7, "#475569"));
+        if (partsTabRotBtn != null) partsTabRotBtn.setBackground(roundedBg(tab == 2 ? "#2563EB" : "#1E293B", 7, "#475569"));
         refreshSelectedPartResizeLabels();
-        BFBlenderBridge.sendResizePart(selectedPartName, selectedPartW, selectedPartD, selectedPartH);
+    }
+
+    private void nudgeSelectedPartAxis(int axisIdx, int dir) {
+        if (selectedPartName == null || selectedPartName.isEmpty()) return;
+        if (partsTransformTab == 0) {
+            double cur = (axisIdx == 0) ? selectedPartW : (axisIdx == 1 ? selectedPartD : selectedPartH);
+            double step = cur >= 500.0 ? 50.0 : (cur >= 100.0 ? 20.0 : 5.0);
+            double next = Math.max(5.0, cur + dir * step);
+            if (axisIdx == 0) selectedPartW = next;
+            else if (axisIdx == 1) selectedPartD = next;
+            else selectedPartH = next;
+            refreshSelectedPartResizeLabels();
+            BFBlenderBridge.sendResizePart(selectedPartName, selectedPartW, selectedPartD, selectedPartH);
+        } else if (partsTransformTab == 1) {
+            double stepM = Math.max(0.05, Math.min(0.40, Math.max(selectedPartW, Math.max(selectedPartD, selectedPartH)) / 4000.0));
+            double dx = (axisIdx == 0) ? dir * stepM : 0.0;
+            double dy = (axisIdx == 1) ? dir * stepM : 0.0;
+            double dz = (axisIdx == 2) ? dir * stepM : 0.0;
+            BFBlenderBridge.sendMovePart(selectedPartName, dx, dy, dz);
+        } else {
+            double rx = (axisIdx == 0) ? dir * 15.0 : 0.0;
+            double ry = (axisIdx == 1) ? dir * 15.0 : 0.0;
+            double rz = (axisIdx == 2) ? dir * 15.0 : 0.0;
+            BFBlenderBridge.sendRotatePart(selectedPartName, rx, ry, rz);
+        }
     }
 
     private void refreshSelectedPartResizeLabels() {
-        if (partsSelectedLabel != null) {
-            partsSelectedLabel.setText("Resize " + selectedPartName + " (mm):");
+        if (partsSelectedLabel != null && !selectedPartName.isEmpty()) {
+            partsSelectedLabel.setText("Active: " + selectedPartName);
         }
-        if (partsDimWLabel != null) partsDimWLabel.setText("W " + Math.round(selectedPartW));
-        if (partsDimDLabel != null) partsDimDLabel.setText("D " + Math.round(selectedPartD));
-        if (partsDimHLabel != null) partsDimHLabel.setText("H " + Math.round(selectedPartH));
+        if (partsCoordLabel != null && !selectedPartName.isEmpty()) {
+            partsCoordLabel.setText(Math.round(selectedPartW) + "×" + Math.round(selectedPartD) + "×" + Math.round(selectedPartH)
+                + "mm  •  (" + String.format(java.util.Locale.US, "%.2f, %.2f, %.2f", selectedPartX, selectedPartY, selectedPartZ) + "m)");
+        }
+        if (partsTransformTab == 0) {
+            if (partsDimWLabel != null) partsDimWLabel.setText("W " + Math.round(selectedPartW));
+            if (partsDimDLabel != null) partsDimDLabel.setText("D " + Math.round(selectedPartD));
+            if (partsDimHLabel != null) partsDimHLabel.setText("H " + Math.round(selectedPartH));
+        } else if (partsTransformTab == 1) {
+            if (partsDimWLabel != null) partsDimWLabel.setText("X");
+            if (partsDimDLabel != null) partsDimDLabel.setText("Y");
+            if (partsDimHLabel != null) partsDimHLabel.setText("Z");
+        } else {
+            if (partsDimWLabel != null) partsDimWLabel.setText("RX");
+            if (partsDimDLabel != null) partsDimDLabel.setText("RY");
+            if (partsDimHLabel != null) partsDimHLabel.setText("RZ");
+        }
+    }
+
+    private void updateActivePartHud(String jsonStr) {
+        try {
+            JSONObject jo = new JSONObject(jsonStr);
+            String hap = jo.optString("haptic", "none");
+            if (!"none".equals(hap)) triggerTactileHaptic(hap);
+            explodedToggleState = jo.optBoolean("exploded", explodedToggleState);
+            if (!jo.optBoolean("has_part", false)) return;
+            selectedPartName = jo.optString("name", "");
+            selectedPartW = jo.optDouble("w_mm", 0.0);
+            selectedPartD = jo.optDouble("d_mm", 0.0);
+            selectedPartH = jo.optDouble("h_mm", 0.0);
+            selectedPartX = jo.optDouble("x_m", 0.0);
+            selectedPartY = jo.optDouble("y_m", 0.0);
+            selectedPartZ = jo.optDouble("z_m", 0.0);
+            refreshSelectedPartResizeLabels();
+            // Auto-surface compact part inspector when user taps a part while exploded!
+            if (explodedToggleState && !showingPartsPane && !padVisible) {
+                showPartsPane(true);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void layoutFloatingPartsAbovePad() {
         if (partsPane == null) return;
         RelativeLayout.LayoutParams lp = (RelativeLayout.LayoutParams) partsPane.getLayoutParams();
         if (lp == null) return;
-        int padH = 0;
-        if (padVisible && padContainer != null && !dockedAtTop) {
-            ViewGroup.LayoutParams plp = padContainer.getLayoutParams();
-            padH = (plp != null && plp.height > 0) ? plp.height : dp(220);
-        }
-        if (padVisible && !dockedAtTop) {
-            lp.height = Math.max(dp(120), screenH - padH - dp(14));
-            lp.topMargin = dp(4);
-        } else {
-            lp.height = Math.max(dp(200), Math.min(Math.round(screenH * 0.64f), dp(330)));
-            lp.topMargin = dp(18);
-        }
+        lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
         partsPane.setLayoutParams(lp);
         partsPane.bringToFront();
     }
@@ -2910,7 +3276,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             partsPane.setVisibility(View.VISIBLE);
             layoutFloatingPartsAbovePad();
         } else {
-            // Keep current Highlight / Isolate active in viewport so user can inspect freely!
+            // Keep Highlight / Isolate active in viewport so user can inspect freely!
             partsPane.setVisibility(View.GONE);
         }
     }
@@ -2924,18 +3290,11 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             double sd = root.optDouble("scene_d_m", 0.0);
             double sh = root.optDouble("scene_h_m", 0.0);
             if (partsSummaryLabel != null) {
-                partsSummaryLabel.setText("PARTS: " + total + " (" + sw + "×" + sd + "×" + sh + "m)");
+                partsSummaryLabel.setText("☰ PARTS (" + total + ") " + sw + "×" + sd + "×" + sh + "m");
             }
             partsListContainer.removeAllViews();
             JSONArray arr = root.optJSONArray("parts");
-            if (arr == null || arr.length() == 0) {
-                TextView empty = new TextView(activity);
-                empty.setText("No mesh parts in scene.");
-                empty.setTextColor(Color.parseColor("#94A3B8"));
-                empty.setPadding(dp(8), dp(14), dp(8), dp(14));
-                partsListContainer.addView(empty);
-                return;
-            }
+            if (arr == null || arr.length() == 0) return;
             int limit = Math.min(arr.length(), 120);
             for (int i = 0; i < limit; i++) {
                 JSONObject p = arr.optJSONObject(i);
@@ -2945,56 +3304,45 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 final double d = p.optDouble("d_mm", 0.0);
                 final double h = p.optDouble("h_mm", 0.0);
                 String mat = p.optString("material", "None");
-                String label = (i + 1) + ". " + pname + "  •  " + Math.round(w) + "×" + Math.round(d) + "×" + Math.round(h) + " mm  [" + mat + "]";
+                String label = (i + 1) + ". " + pname + " • " + Math.round(w) + "×" + Math.round(d) + "×" + Math.round(h) + " [" + mat + "]";
 
                 boolean isSel = pname.equals(selectedPartName);
                 TextView card = new TextView(activity);
                 card.setText(label);
                 card.setTextColor(Color.parseColor("#F8FAFC"));
-                card.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                card.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
                 card.setTypeface(Typeface.DEFAULT_BOLD);
                 card.setIncludeFontPadding(false);
-                card.setPadding(dp(8), dp(6), dp(8), dp(6));
-                card.setBackground(roundedBg(isSel ? "#1E3A5F" : "#1E293B", 7, isSel ? "#38BDF8" : "#334155"));
+                card.setPadding(dp(7), dp(5), dp(7), dp(5));
+                card.setBackground(roundedBg(isSel ? "#1E3A5F" : "#CC1E293B", 7, isSel ? "#38BDF8" : "#334155"));
                 card.setOnClickListener(v -> {
                     selectedPartName = pname;
-                    selectedPartW = w;
-                    selectedPartD = d;
-                    selectedPartH = h;
-                    if (partsResizeRow != null) partsResizeRow.setVisibility(View.VISIBLE);
+                    selectedPartW = w; selectedPartD = d; selectedPartH = h;
                     refreshSelectedPartResizeLabels();
                     if (partsIsolateMode) {
                         BFBlenderBridge.sendIsolateObject(pname);
-                        flashFeedback("Isolated: " + pname, BFVoiceController.STATUS_OK);
                     } else {
                         BFBlenderBridge.sendHighlightObject(pname);
-                        flashFeedback("Highlighted: " + pname, BFVoiceController.STATUS_OK);
                     }
                 });
                 LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                cLp.bottomMargin = dp(4);
+                cLp.bottomMargin = dp(3);
                 partsListContainer.addView(card, cLp);
             }
-            if (arr.length() > limit) {
-                TextView more = new TextView(activity);
-                more.setText("Showing first " + limit + " of " + arr.length() + " parts");
-                more.setTextColor(Color.parseColor("#93C5FD"));
-                more.setGravity(Gravity.CENTER);
-                more.setPadding(dp(6), dp(6), dp(6), dp(6));
-                partsListContainer.addView(more);
-            }
-            showPartsPane(true);
         } catch (Throwable t) {
             Log.w(TAG, "Parts report parse error", t);
         }
     }
 
+    // =========================================================================
+    // PERSISTENT BUILD PLAYER BAR (SEPARATE PAUSE & REPLAY — NEVER AUTO-RESTARTS!)
+    // =========================================================================
     private void buildFloatingBuildPlayerBar(ViewGroup rootLayout) {
         buildPlayerBar = new LinearLayout(activity);
         buildPlayerBar.setOrientation(LinearLayout.VERTICAL);
-        buildPlayerBar.setBackground(roundedBg("#EB0F172A", 12, "#22C55E"));
-        buildPlayerBar.setPadding(dp(10), dp(6), dp(10), dp(6));
+        buildPlayerBar.setBackground(roundedBg("#C80F172A", 12, "#22C55E"));
+        buildPlayerBar.setPadding(dp(9), dp(5), dp(9), dp(5));
         buildPlayerBar.setVisibility(View.GONE);
         buildPlayerBar.setClickable(true);
         buildPlayerBar.setFocusable(false);
@@ -3002,7 +3350,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         buildHudMainText = new TextView(activity);
         buildHudMainText.setText("BUILD STEP 1/1 • Preparing...");
         buildHudMainText.setTextColor(Color.parseColor("#4ADE80"));
-        buildHudMainText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        buildHudMainText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         buildHudMainText.setTypeface(Typeface.DEFAULT_BOLD);
         buildHudMainText.setIncludeFontPadding(false);
         buildHudMainText.setSingleLine(true);
@@ -3011,48 +3359,50 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         buildHudSubText = new TextView(activity);
         buildHudSubText.setText("Size: -- mm  •  Material: --  •  00:00");
         buildHudSubText.setTextColor(Color.parseColor("#E2E8F0"));
-        buildHudSubText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        buildHudSubText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         buildHudSubText.setIncludeFontPadding(false);
         buildHudSubText.setSingleLine(true);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        subLp.topMargin = dp(2);
-        subLp.bottomMargin = dp(5);
+        subLp.topMargin = dp(2); subLp.bottomMargin = dp(4);
         buildPlayerBar.addView(buildHudSubText, subLp);
 
         LinearLayout ctrlRow = new LinearLayout(activity);
         ctrlRow.setOrientation(LinearLayout.HORIZONTAL);
         ctrlRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        TextView prevStepBtn = makeBtn("◀", "#1E293B", "#93C5FD", 11, 14, v ->
+        TextView prevStepBtn = makeBtn("◀", "#1E293B", "#93C5FD", 10, 13, v ->
             BFBlenderBridge.sendBuildControl("prev", BUILD_SPEEDS[buildSpeedIdx]));
-        buildPauseBtn = makeBtn("⏸ PAUSE", "#1D4ED8", "#FFFFFF", 10, 12, v ->
+        buildPauseBtn = makeBtn("⏸ PAUSE", "#1D4ED8", "#FFFFFF", 9, 11, v ->
             BFBlenderBridge.sendBuildControl("pause_toggle", BUILD_SPEEDS[buildSpeedIdx]));
-        TextView nextStepBtn = makeBtn("▶", "#1E293B", "#93C5FD", 11, 14, v ->
+        TextView nextStepBtn = makeBtn("▶", "#1E293B", "#93C5FD", 10, 13, v ->
             BFBlenderBridge.sendBuildControl("next", BUILD_SPEEDS[buildSpeedIdx]));
-        buildSpeedBtn = makeBtn("1x", "#0F4C5C", "#FDE68A", 10, 12, v -> {
+        TextView replayBtn = makeBtn("↺ REPLAY", "#14532D", "#86EFAC", 9, 11, v ->
+            BFBlenderBridge.sendBuildControl("replay", BUILD_SPEEDS[buildSpeedIdx]));
+        buildSpeedBtn = makeBtn("1x", "#0F4C5C", "#FDE68A", 9, 11, v -> {
             buildSpeedIdx = (buildSpeedIdx + 1) % BUILD_SPEEDS.length;
             double sp = BUILD_SPEEDS[buildSpeedIdx];
             buildSpeedBtn.setText((sp == Math.floor(sp) ? String.valueOf((int) sp) : String.valueOf(sp)) + "x");
             BFBlenderBridge.sendBuildControl("speed", sp);
         });
-        TextView stopBtn = makeBtn("✕ EXIT", "#7F1D1D", "#FECACA", 10, 12, v -> {
+        TextView stopBtn = makeBtn("✕ EXIT", "#7F1D1D", "#FECACA", 9, 11, v -> {
             showBuildPlayerBar(false);
             BFBlenderBridge.sendBuildControl("stop", BUILD_SPEEDS[buildSpeedIdx]);
         });
 
-        addFixed(ctrlRow, prevStepBtn, dp(36), dp(28), dp(4));
-        addFixed(ctrlRow, buildPauseBtn, dp(76), dp(28), dp(4));
-        addFixed(ctrlRow, nextStepBtn, dp(36), dp(28), dp(4));
-        addFixed(ctrlRow, buildSpeedBtn, dp(48), dp(28), dp(4));
-        addFixed(ctrlRow, stopBtn, dp(62), dp(28), 0);
+        addFixed(ctrlRow, prevStepBtn, dp(32), dp(27), dp(3));
+        addFixed(ctrlRow, buildPauseBtn, dp(68), dp(27), dp(3));
+        addFixed(ctrlRow, nextStepBtn, dp(32), dp(27), dp(3));
+        addFixed(ctrlRow, replayBtn, dp(66), dp(27), dp(3));
+        addFixed(ctrlRow, buildSpeedBtn, dp(42), dp(27), dp(3));
+        addFixed(ctrlRow, stopBtn, dp(54), dp(27), 0);
         buildPlayerBar.addView(ctrlRow);
 
         RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.addRule(RelativeLayout.CENTER_HORIZONTAL);
         lp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
-        lp.bottomMargin = dp(14);
+        lp.bottomMargin = dp(10);
         rootLayout.addView(buildPlayerBar, lp);
     }
 
@@ -3092,13 +3442,16 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 buildHudSubText.setText(w + "×" + d + "×" + h + " mm  [" + mat + "]  •  " + elapsed);
             }
             if (buildPauseBtn != null) {
-                buildPauseBtn.setText(done ? "↺ REPLAY" : (paused ? "▶ PLAY" : "⏸ PAUSE"));
-                buildPauseBtn.setBackground(roundedBg(done ? "#15803D" : "#1D4ED8", 7, "#93C5FD"));
+                buildPauseBtn.setText(paused ? "▶ PLAY" : "⏸ PAUSE");
+                buildPauseBtn.setBackground(roundedBg(paused ? "#15803D" : "#1D4ED8", 7, "#93C5FD"));
             }
         } catch (Throwable ignored) {
         }
     }
 
+    // =========================================================================
+    // QUADRATIC SMOOTH DRAGGABLE WALK JOYSTICK + SPEED TOGGLE
+    // =========================================================================
     private final class BFWalkJoystickView extends View {
         private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint crossPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -3127,7 +3480,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             canvas.drawCircle(cx, cy, maxR, ringPaint);
             float kx = cx + knobX * (maxR * 0.72f);
             float ky = cy - knobY * (maxR * 0.72f);
-            canvas.drawCircle(kx, ky, dp(18), knobPaint);
+            canvas.drawCircle(kx, ky, dp(17), knobPaint);
         }
 
         @Override
@@ -3140,22 +3493,15 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 float dx = (event.getX() - cx) / maxR;
                 float dy = (cy - event.getY()) / maxR;
                 float mag = (float) Math.hypot(dx, dy);
-                if (mag > 1.0f) {
-                    dx /= mag;
-                    dy /= mag;
-                }
-                knobX = dx;
-                knobY = dy;
-                walkJoyX = dx;
-                walkJoyY = dy;
+                if (mag > 1.0f) { dx /= mag; dy /= mag; }
+                knobX = dx; knobY = dy;
+                walkJoyX = dx; walkJoyY = dy;
                 invalidate();
                 return true;
             }
             if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
-                knobX = 0f;
-                knobY = 0f;
-                walkJoyX = 0f;
-                walkJoyY = 0f;
+                knobX = 0f; knobY = 0f;
+                walkJoyX = 0f; walkJoyY = 0f;
                 invalidate();
                 return true;
             }
@@ -3166,16 +3512,8 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private void attachHoldWalkBtn(View btn, final float zVal, final float yawVal) {
         btn.setOnTouchListener((v, event) -> {
             int act = event.getActionMasked();
-            if (act == MotionEvent.ACTION_DOWN) {
-                walkBtnZ = zVal;
-                walkBtnYaw = yawVal;
-                return true;
-            }
-            if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
-                walkBtnZ = 0f;
-                walkBtnYaw = 0f;
-                return true;
-            }
+            if (act == MotionEvent.ACTION_DOWN) { walkBtnZ = zVal; walkBtnYaw = yawVal; return true; }
+            if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) { walkBtnZ = 0f; walkBtnYaw = 0f; return true; }
             return false;
         });
     }
@@ -3183,35 +3521,36 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private void buildFloatingWalkPad(ViewGroup rootLayout) {
         walkPad = new LinearLayout(activity);
         walkPad.setOrientation(LinearLayout.VERTICAL);
-        walkPad.setBackground(roundedBg("#D80F172A", 14, "#60A5FA"));
+        walkPad.setBackground(roundedBg("#BA0F172A", 14, "#60A5FA"));
         walkPad.setPadding(dp(7), dp(5), dp(7), dp(6));
         walkPad.setVisibility(View.GONE);
         walkPad.setClickable(true);
         walkPad.setFocusable(false);
 
-        // Draggable Top Handle so user can move Joystick anywhere on screen!
         LinearLayout dragHdr = new LinearLayout(activity);
         dragHdr.setOrientation(LinearLayout.HORIZONTAL);
         dragHdr.setGravity(Gravity.CENTER_VERTICAL);
-        dragHdr.setBackground(roundedBg("#1E293B", 8, "#334155"));
-        dragHdr.setPadding(dp(6), dp(2), dp(4), dp(2));
-        LinearLayout.LayoutParams dhLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(24));
-        dhLp.bottomMargin = dp(5);
+        LinearLayout.LayoutParams dhLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(23));
+        dhLp.bottomMargin = dp(4);
 
         TextView wTitle = new TextView(activity);
         wTitle.setText("☰ WALK");
         wTitle.setTextColor(Color.parseColor("#93C5FD"));
-        wTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        wTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
         wTitle.setTypeface(Typeface.DEFAULT_BOLD);
         wTitle.setIncludeFontPadding(false);
         dragHdr.addView(wTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView exitWalk = makeBtn("EXIT", "#7F1D1D", "#FECACA", 9, 11, v -> {
+        walkSpeedBtn = makeBtn(WALK_SPEED_LBLS[walkSpeedIdx], "#0F4C5C", "#FDE68A", 9, 10, v -> {
+            walkSpeedIdx = (walkSpeedIdx + 1) % WALK_SPEEDS.length;
+            walkSpeedBtn.setText(WALK_SPEED_LBLS[walkSpeedIdx]);
+        });
+        TextView exitWalk = makeBtn("EXIT", "#7F1D1D", "#FECACA", 9, 10, v -> {
             showWalkPad(false);
             sendDirectBridgeModeCmd("walk exit");
         });
-        addFixed(dragHdr, exitWalk, dp(42), dp(20), 0);
+        addFixed(dragHdr, walkSpeedBtn, dp(42), dp(20), dp(4));
+        addFixed(dragHdr, exitWalk, dp(38), dp(20), 0);
         walkPad.addView(dragHdr, dhLp);
 
         dragHdr.setOnTouchListener(new View.OnTouchListener() {
@@ -3222,10 +3561,8 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 RelativeLayout.LayoutParams cur = (RelativeLayout.LayoutParams) walkPad.getLayoutParams();
                 switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        downRawX = event.getRawX();
-                        downRawY = event.getRawY();
-                        startLeft = cur.leftMargin;
-                        startTop = cur.topMargin;
+                        downRawX = event.getRawX(); downRawY = event.getRawY();
+                        startLeft = cur.leftMargin; startTop = cur.topMargin;
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         int w = Math.max(dp(170), walkPad.getWidth());
@@ -3244,7 +3581,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         body.setGravity(Gravity.CENTER_VERTICAL);
 
         walkJoystick = new BFWalkJoystickView(activity);
-        LinearLayout.LayoutParams jLp = new LinearLayout.LayoutParams(dp(112), dp(112));
+        LinearLayout.LayoutParams jLp = new LinearLayout.LayoutParams(dp(108), dp(108));
         jLp.rightMargin = dp(6);
         body.addView(walkJoystick, jLp);
 
@@ -3253,49 +3590,43 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
 
         LinearLayout turnRow = new LinearLayout(activity);
         turnRow.setOrientation(LinearLayout.HORIZONTAL);
-        TextView btnTL = makeBtn("↺", "#1E293B", "#C7D2FE", 12, 16, null);
-        TextView btnTR = makeBtn("↻", "#1E293B", "#C7D2FE", 12, 16, null);
+        TextView btnTL = makeBtn("↺", "#1E293B", "#C7D2FE", 12, 15, null);
+        TextView btnTR = makeBtn("↻", "#1E293B", "#C7D2FE", 12, 15, null);
         attachHoldWalkBtn(btnTL, 0f, 1.0f);
         attachHoldWalkBtn(btnTR, 0f, -1.0f);
-        addFixed(turnRow, btnTL, dp(34), dp(34), dp(4));
-        addFixed(turnRow, btnTR, dp(34), dp(34), 0);
+        addFixed(turnRow, btnTL, dp(33), dp(32), dp(4));
+        addFixed(turnRow, btnTR, dp(33), dp(32), 0);
         sideCol.addView(turnRow);
 
         LinearLayout elevRow = new LinearLayout(activity);
         elevRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams erLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams erLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         erLp.topMargin = dp(4);
         TextView btnUp = makeBtn("↑", "#0F4C5C", "#FFFFFF", 12, 15, null);
         TextView btnDn = makeBtn("↓", "#0F4C5C", "#FFFFFF", 12, 15, null);
         attachHoldWalkBtn(btnUp, 1.0f, 0f);
         attachHoldWalkBtn(btnDn, -1.0f, 0f);
-        addFixed(elevRow, btnUp, dp(34), dp(34), dp(4));
-        addFixed(elevRow, btnDn, dp(34), dp(34), 0);
+        addFixed(elevRow, btnUp, dp(33), dp(32), dp(4));
+        addFixed(elevRow, btnDn, dp(33), dp(32), 0);
         sideCol.addView(elevRow, erLp);
 
         TextView focusBtn = makeBtn("◎ AIM", "#1D4ED8", "#FFFFFF", 9, 11, v -> sendDirectBridgeModeCmd("walk focus"));
-        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(dp(72), dp(32));
-        fLp.topMargin = dp(5);
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(dp(70), dp(30));
+        fLp.topMargin = dp(4);
         sideCol.addView(focusBtn, fLp);
 
         body.addView(sideCol);
         walkPad.addView(body);
 
-        // Default Left-Bottom position (clear of Blender's right-side tools!) using explicit top/left for dragging!
-        RelativeLayout.LayoutParams wpLp = new RelativeLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        wpLp.leftMargin = dp(14);
-        wpLp.topMargin = Math.max(dp(40), screenH - dp(170));
+        RelativeLayout.LayoutParams wpLp = new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wpLp.leftMargin = dp(12);
+        wpLp.topMargin = Math.max(dp(40), screenH - dp(164));
         rootLayout.addView(walkPad, wpLp);
     }
 
     private void showWalkPad(boolean show) {
         showingWalkPad = show;
-        walkJoyX = 0f;
-        walkJoyY = 0f;
-        walkBtnZ = 0f;
-        walkBtnYaw = 0f;
+        walkJoyX = 0f; walkJoyY = 0f; walkBtnZ = 0f; walkBtnYaw = 0f;
         handler.removeCallbacks(walkTickTask);
         if (walkPad != null) {
             walkPad.setVisibility(show ? View.VISIBLE : View.GONE);
@@ -3307,72 +3638,141 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     }
 
     // =========================================================================
-    // V25 STRUCTURAL STRESS TEST HUD BAR + HOLLYWOOD GYROSCOPE VCAM CONTROLLER
+    // ADAPTIVE HINGE CONTROL BAR (ALL/SEL + AUTO/DOOR/FLAP/LEG!)
     // =========================================================================
+    private void buildFloatingHingeBar(ViewGroup rootLayout) {
+        hingeBar = new LinearLayout(activity);
+        hingeBar.setOrientation(LinearLayout.HORIZONTAL);
+        hingeBar.setGravity(Gravity.CENTER_VERTICAL);
+        hingeBar.setBackground(roundedBg("#C80F172A", 12, "#38BDF8"));
+        hingeBar.setPadding(dp(8), dp(5), dp(8), dp(5));
+        hingeBar.setVisibility(View.GONE);
+        hingeBar.setClickable(true);
+        hingeBar.setFocusable(false);
+
+        TextView foldBtn = makeBtn("FOLD / OPEN", "#1D4ED8", "#FFFFFF", 9, 11, v ->
+            BFBlenderBridge.sendHingeControl("toggle", hingeScope, hingeKind));
+        hingeScopeBtn = makeBtn("ALL", "#0F4C5C", "#FDE68A", 9, 11, v -> {
+            hingeScope = "all".equals(hingeScope) ? "selected" : "all";
+            hingeScopeBtn.setText("all".equals(hingeScope) ? "ALL" : "SEL");
+            BFBlenderBridge.sendHingeControl("fold", hingeScope, hingeKind);
+        });
+        hingeKindBtn = makeBtn("AUTO", "#334155", "#E2E8F0", 9, 11, v -> {
+            if ("auto".equals(hingeKind)) hingeKind = "door";
+            else if ("door".equals(hingeKind)) hingeKind = "flap";
+            else if ("flap".equals(hingeKind)) hingeKind = "leg";
+            else hingeKind = "auto";
+            hingeKindBtn.setText(hingeKind.toUpperCase(java.util.Locale.US));
+            BFBlenderBridge.sendHingeControl("fold", hingeScope, hingeKind);
+        });
+        TextView rstHinge = makeBtn("RESET", "#334155", "#93C5FD", 9, 11, v ->
+            BFBlenderBridge.sendHingeControl("reset", hingeScope, hingeKind));
+        TextView exitHinge = makeBtn("✕ EXIT", "#7F1D1D", "#FECACA", 9, 11, v -> {
+            hingeActive = false;
+            showHingeBar(false);
+            BFBlenderBridge.sendHingeControl("reset", hingeScope, hingeKind);
+        });
+
+        addFixed(hingeBar, foldBtn, dp(84), dp(27), dp(4));
+        addFixed(hingeBar, hingeScopeBtn, dp(42), dp(27), dp(4));
+        addFixed(hingeBar, hingeKindBtn, dp(52), dp(27), dp(4));
+        addFixed(hingeBar, rstHinge, dp(50), dp(27), dp(4));
+        addFixed(hingeBar, exitHinge, dp(52), dp(27), 0);
+
+        RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.addRule(RelativeLayout.CENTER_HORIZONTAL);
+        lp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
+        lp.bottomMargin = dp(10);
+        rootLayout.addView(hingeBar, lp);
+    }
+
+    private void showHingeBar(boolean show) {
+        if (hingeBar != null) {
+            hingeBar.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (show) hingeBar.bringToFront();
+        }
+    }
+
+    // =========================================================================
+    // ADAPTIVE 2-ROW STRESS TEST BAR (DYNAMIC LOAD PRESETS + NEVER CLIPS!)
+    // =========================================================================
+    private static String formatLoadLabel(double kg) {
+        if (kg >= 1000.0) {
+            double t = kg / 1000.0;
+            return (t == Math.floor(t) ? String.valueOf((int) t) : String.format(java.util.Locale.US, "%.1f", t)) + "t";
+        }
+        return Math.round(kg) + "kg";
+    }
+
     private void buildFloatingStressBar(ViewGroup rootLayout) {
         stressBar = new LinearLayout(activity);
         stressBar.setOrientation(LinearLayout.VERTICAL);
-        stressBar.setBackground(roundedBg("#EB0F172A", 12, "#F97316"));
-        stressBar.setPadding(dp(10), dp(6), dp(10), dp(6));
+        stressBar.setBackground(roundedBg("#C80F172A", 12, "#F97316"));
+        stressBar.setPadding(dp(9), dp(5), dp(9), dp(5));
         stressBar.setVisibility(View.GONE);
         stressBar.setClickable(true);
         stressBar.setFocusable(false);
 
         stressHudMain = new TextView(activity);
-        stressHudMain.setText("STRESS TEST • Computing...");
+        stressHudMain.setText("STRESS TEST • Analyzing slab...");
         stressHudMain.setTextColor(Color.parseColor("#FDBA74"));
-        stressHudMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        stressHudMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         stressHudMain.setTypeface(Typeface.DEFAULT_BOLD);
         stressHudMain.setIncludeFontPadding(false);
         stressHudMain.setSingleLine(true);
         stressBar.addView(stressHudMain);
 
         stressHudSub = new TextView(activity);
-        stressHudSub.setText("Load: 100 kg @ Center  •  Peak: -- MPa");
+        stressHudSub.setText("Adaptive load presets calibrating...");
         stressHudSub.setTextColor(Color.parseColor("#E2E8F0"));
-        stressHudSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        stressHudSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         stressHudSub.setIncludeFontPadding(false);
         stressHudSub.setSingleLine(true);
-        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sLp.topMargin = dp(2);
-        sLp.bottomMargin = dp(5);
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sLp.topMargin = dp(1); sLp.bottomMargin = dp(4);
         stressBar.addView(stressHudSub, sLp);
 
-        LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-
-        final int[] loads = {20, 50, 100, 250, 500};
-        for (int i = 0; i < loads.length; i++) {
-            final int kg = loads[i];
-            TextView lb = makeBtn(kg + "kg", "#1E293B", "#F8FAFC", 9, 11, v -> {
-                stressLoadKg = kg;
+        // Row 1: 5 Adaptive Load Preset Buttons
+        LinearLayout row1 = new LinearLayout(activity);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams r1Lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26));
+        r1Lp.bottomMargin = dp(4);
+        for (int i = 0; i < 5; i++) {
+            final int idx = i;
+            stressLoadBtns[i] = makeBtn(formatLoadLabel(stressPresetKgs[i]), "#1E293B", "#F8FAFC", 9, 11, v -> {
+                stressLoadKg = stressPresetKgs[idx];
                 BFBlenderBridge.sendStressTest(stressLoadKg, stressSpot);
             });
-            addFixed(row, lb, dp(42), dp(28), dp(3));
+            addFixed(row1, stressLoadBtns[i], dp(48), dp(26), i < 4 ? dp(4) : 0);
         }
+        stressBar.addView(row1, r1Lp);
 
-        stressSpotBtn = makeBtn("CENTER", "#0E7490", "#FFFFFF", 9, 11, v -> {
+        // Row 2: Spot Toggle + Exit (ALWAYS visible, never clipped!)
+        LinearLayout row2 = new LinearLayout(activity);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setGravity(Gravity.CENTER_VERTICAL);
+        stressSpotBtn = makeBtn("SPOT: CENTER", "#0E7490", "#FFFFFF", 9, 11, v -> {
             if ("center".equals(stressSpot)) stressSpot = "edge";
             else if ("edge".equals(stressSpot)) stressSpot = "leg";
             else stressSpot = "center";
-            stressSpotBtn.setText("leg".equals(stressSpot) ? "OVER LEG" : stressSpot.toUpperCase(java.util.Locale.US));
+            stressSpotBtn.setText("leg".equals(stressSpot) ? "SPOT: OVER LEG" : ("SPOT: " + stressSpot.toUpperCase(java.util.Locale.US)));
             BFBlenderBridge.sendStressTest(stressLoadKg, stressSpot);
         });
-        TextView exitStressBtn = makeBtn("✕ EXIT", "#7F1D1D", "#FECACA", 9, 11, v -> {
+        TextView exitStressBtn = makeBtn("✕ EXIT STRESS", "#7F1D1D", "#FECACA", 9, 11, v -> {
+            stressActive = false;
             showStressBar(false);
             BFBlenderBridge.sendClearStress();
         });
-        addFixed(row, stressSpotBtn, dp(64), dp(28), dp(4));
-        addFixed(row, exitStressBtn, dp(54), dp(28), 0);
-        stressBar.addView(row);
+        addFixed(row2, stressSpotBtn, dp(132), dp(26), dp(6));
+        addFixed(row2, exitStressBtn, dp(116), dp(26), 0);
+        stressBar.addView(row2);
 
         RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.addRule(RelativeLayout.CENTER_HORIZONTAL);
         lp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
-        lp.bottomMargin = dp(14);
+        lp.bottomMargin = dp(10);
         rootLayout.addView(stressBar, lp);
     }
 
@@ -3387,6 +3787,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         try {
             JSONObject jo = new JSONObject(jsonStr);
             boolean active = jo.optBoolean("active", false);
+            stressActive = active;
             if (!active) {
                 showStressBar(false);
                 return;
@@ -3394,6 +3795,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             showStressBar(true);
             String obj = jo.optString("obj", "Part");
             double kg = jo.optDouble("load_kg", 100.0);
+            stressLoadKg = kg;
             String spot = jo.optString("spot", "center").toUpperCase(java.util.Locale.US);
             double peak = jo.optDouble("peak_mpa", 0.0);
             double yld = jo.optDouble("yield_mpa", 34.0);
@@ -3402,56 +3804,94 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             String colHex = "OVERLOAD!".equals(verdict) ? "#F87171" : ("WARNING".equals(verdict) ? "#FACC15" : "#4ADE80");
             if (stressHudMain != null) {
                 stressHudMain.setTextColor(Color.parseColor(colHex));
-                stressHudMain.setText(verdict + "  •  Safety Factor: " + sf + "x  (" + obj + ")");
+                stressHudMain.setText(verdict + " • SF " + sf + "x • " + obj);
             }
             if (stressHudSub != null) {
-                stressHudSub.setText("Load: " + Math.round(kg) + " kg @ " + spot + "  •  Stress: " + peak + " / " + yld + " MPa");
+                stressHudSub.setText(formatLoadLabel(kg) + " @ " + spot + " • " + peak + "/" + yld + " MPa");
+            }
+            JSONArray pre = jo.optJSONArray("presets");
+            if (pre != null) {
+                for (int i = 0; i < Math.min(5, pre.length()); i++) {
+                    double pv = pre.optDouble(i, stressPresetKgs[i]);
+                    stressPresetKgs[i] = pv;
+                    if (stressLoadBtns[i] != null) {
+                        stressLoadBtns[i].setText(formatLoadLabel(pv));
+                        boolean isCur = Math.abs(pv - kg) < 1.0;
+                        stressLoadBtns[i].setBackground(roundedBg(isCur ? "#0E7490" : "#1E293B", 7, isCur ? "#67E8F9" : "#475569"));
+                    }
+                }
             }
             if (stressBar != null) {
-                stressBar.setBackground(roundedBg("#EB0F172A", 12, colHex));
+                stressBar.setBackground(roundedBg("#C80F172A", 12, colHex));
             }
+            if ("OVERLOAD!".equals(verdict)) triggerTactileHaptic("bump");
         } catch (Throwable ignored) {
         }
+    }
+
+    // =========================================================================
+    // LOCKED GYROSCOPE VCAM BAR + LIVE LOCAL DOLLY + PLAY SHOT
+    // =========================================================================
+    private void attachHoldDollyBtn(View btn, final float fwd, final float right, final float up) {
+        btn.setOnTouchListener((v, event) -> {
+            int act = event.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN) {
+                vcamDollyFwd = fwd; vcamDollyRight = right; vcamDollyUp = up;
+                return true;
+            }
+            if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                vcamDollyFwd = 0f; vcamDollyRight = 0f; vcamDollyUp = 0f;
+                return true;
+            }
+            return false;
+        });
     }
 
     private void buildFloatingVcamBar(ViewGroup rootLayout) {
         vcamBar = new LinearLayout(activity);
         vcamBar.setOrientation(LinearLayout.VERTICAL);
-        vcamBar.setBackground(roundedBg("#EB0F172A", 12, "#A78BFA"));
-        vcamBar.setPadding(dp(10), dp(6), dp(10), dp(6));
+        vcamBar.setBackground(roundedBg("#C80F172A", 12, "#A78BFA"));
+        vcamBar.setPadding(dp(9), dp(5), dp(9), dp(5));
         vcamBar.setVisibility(View.GONE);
         vcamBar.setClickable(true);
         vcamBar.setFocusable(false);
 
         vcamStatusText = new TextView(activity);
-        vcamStatusText.setText("GYRO VCAM LIVE • Pan & Tilt phone like a Steadicam");
+        vcamStatusText.setText("GYRO VCAM LOCKED • Tilt Phone + Hold Dolly");
         vcamStatusText.setTextColor(Color.parseColor("#C4B5FD"));
-        vcamStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        vcamStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         vcamStatusText.setTypeface(Typeface.DEFAULT_BOLD);
         vcamStatusText.setIncludeFontPadding(false);
         vcamStatusText.setSingleLine(true);
-        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tLp.bottomMargin = dp(5);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tLp.bottomMargin = dp(4);
         vcamBar.addView(vcamStatusText, tLp);
 
-        LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+        // Row 1: Recenter, Record, Play Shot, Sensitivity, Exit
+        LinearLayout row1 = new LinearLayout(activity);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        row1.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams r1Lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(27));
+        r1Lp.bottomMargin = dp(4);
 
-        TextView recenterBtn = makeBtn("◎ RECENTER", "#1E3A5F", "#93C5FD", 9, 11, v -> {
+        TextView recenterBtn = makeBtn("◎ CTR", "#1E3A5F", "#93C5FD", 9, 11, v -> {
             vcamHasBase = false;
             BFBlenderBridge.sendVcamControl("recenter");
             flashFeedback("VCam Recentered", BFVoiceController.STATUS_INFO);
         });
-        vcamRecBtn = makeBtn("● REC", "#991B1B", "#FFFFFF", 10, 12, v -> {
+        vcamRecBtn = makeBtn("● REC", "#991B1B", "#FFFFFF", 9, 11, v -> {
             vcamRecording = !vcamRecording;
-            vcamRecBtn.setText(vcamRecording ? "■ STOP REC" : "● REC");
+            vcamRecBtn.setText(vcamRecording ? "■ STOP" : "● REC");
             vcamRecBtn.setBackground(roundedBg(vcamRecording ? "#DC2626" : "#991B1B", 7, "#FCA5A5"));
             BFBlenderBridge.sendVcamControl(vcamRecording ? "rec_start" : "rec_stop");
             if (vcamStatusText != null) {
-                vcamStatusText.setText(vcamRecording ? "● RECORDING KEYFRAMES ON TIMELINE..." : "GYRO VCAM LIVE • Pan & Tilt phone");
+                vcamStatusText.setText(vcamRecording ? "● RECORDING KEYFRAMES..." : "GYRO VCAM LOCKED • Ready");
             }
+        });
+        TextView playShotBtn = makeBtn("▶ PLAY", "#14532D", "#86EFAC", 9, 11, v -> {
+            vcamRecording = false;
+            if (vcamRecBtn != null) vcamRecBtn.setText("● REC");
+            BFBlenderBridge.sendVcamControl("play_shot");
         });
         vcamSensBtn = makeBtn("1.0x", "#0F4C5C", "#FDE68A", 9, 11, v -> {
             vcamSensIdx = (vcamSensIdx + 1) % VCAM_SENS.length;
@@ -3459,17 +3899,42 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         });
         TextView exitVcamBtn = makeBtn("✕ EXIT", "#334155", "#FFFFFF", 9, 11, v -> stopGyroVcam(true));
 
-        addFixed(row, recenterBtn, dp(84), dp(28), dp(4));
-        addFixed(row, vcamRecBtn, dp(76), dp(28), dp(4));
-        addFixed(row, vcamSensBtn, dp(46), dp(28), dp(4));
-        addFixed(row, exitVcamBtn, dp(56), dp(28), 0);
-        vcamBar.addView(row);
+        addFixed(row1, recenterBtn, dp(52), dp(26), dp(3));
+        addFixed(row1, vcamRecBtn, dp(58), dp(26), dp(3));
+        addFixed(row1, playShotBtn, dp(54), dp(26), dp(3));
+        addFixed(row1, vcamSensBtn, dp(42), dp(26), dp(3));
+        addFixed(row1, exitVcamBtn, dp(50), dp(26), 0);
+        vcamBar.addView(row1, r1Lp);
+
+        // Row 2: Live Dolly Pad (fly straight through doorways while panning!)
+        LinearLayout row2 = new LinearLayout(activity);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setGravity(Gravity.CENTER_VERTICAL);
+        TextView dFwd = makeBtn("▲ FWD", "#1E293B", "#7DD3FC", 9, 10, null);
+        TextView dBak = makeBtn("▼ BACK", "#1E293B", "#7DD3FC", 9, 10, null);
+        TextView dLft = makeBtn("◀ L", "#1E293B", "#CBD5E1", 9, 10, null);
+        TextView dRgt = makeBtn("▶ R", "#1E293B", "#CBD5E1", 9, 10, null);
+        TextView dUp  = makeBtn("↑ UP", "#0F4C5C", "#FFFFFF", 9, 10, null);
+        TextView dDn  = makeBtn("↓ DN", "#0F4C5C", "#FFFFFF", 9, 10, null);
+        attachHoldDollyBtn(dFwd, 1.0f, 0f, 0f);
+        attachHoldDollyBtn(dBak, -1.0f, 0f, 0f);
+        attachHoldDollyBtn(dLft, 0f, -1.0f, 0f);
+        attachHoldDollyBtn(dRgt, 0f, 1.0f, 0f);
+        attachHoldDollyBtn(dUp, 0f, 0f, 1.0f);
+        attachHoldDollyBtn(dDn, 0f, 0f, -1.0f);
+        addFixed(row2, dFwd, dp(48), dp(26), dp(3));
+        addFixed(row2, dBak, dp(50), dp(26), dp(3));
+        addFixed(row2, dLft, dp(38), dp(26), dp(3));
+        addFixed(row2, dRgt, dp(38), dp(26), dp(3));
+        addFixed(row2, dUp,  dp(42), dp(26), dp(3));
+        addFixed(row2, dDn,  dp(42), dp(26), 0);
+        vcamBar.addView(row2);
 
         RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.addRule(RelativeLayout.CENTER_HORIZONTAL);
         lp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
-        lp.bottomMargin = dp(14);
+        lp.bottomMargin = dp(10);
         rootLayout.addView(vcamBar, lp);
     }
 
@@ -3493,16 +3958,17 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             vcamActive = true;
             vcamRecording = false;
             vcamHasBase = false;
-            vcamSmoothPitch = 0f;
-            vcamSmoothYaw = 0f;
-            vcamSmoothRoll = 0f;
+            vcamSmoothPitch = 0f; vcamSmoothYaw = 0f; vcamSmoothRoll = 0f;
+            vcamDollyFwd = 0f; vcamDollyRight = 0f; vcamDollyUp = 0f;
             if (vcamRecBtn != null) vcamRecBtn.setText("● REC");
-            if (vcamStatusText != null) vcamStatusText.setText("GYRO VCAM LIVE • Pan & Tilt phone like a Steadicam");
+            if (vcamStatusText != null) vcamStatusText.setText("GYRO VCAM LOCKED • Tilt Phone + Hold Dolly");
             if (vcamBar != null) {
                 vcamBar.setVisibility(View.VISIBLE);
                 vcamBar.bringToFront();
             }
             BFBlenderBridge.sendVcamControl("enter");
+            handler.removeCallbacks(vcamDollyTask);
+            handler.postDelayed(vcamDollyTask, 55L);
 
             if (vcamSensorListener == null) {
                 vcamSensorListener = new SensorEventListener() {
@@ -3517,16 +3983,13 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                         lastVcamSendMs = now;
                         try {
                             SensorManager.getRotationMatrixFromVector(rotMat, event.values);
-                            // Landscape camera coordinate remapping
                             SensorManager.remapCoordinateSystem(rotMat, SensorManager.AXIS_Y, SensorManager.AXIS_MINUS_X, remapMat);
                             SensorManager.getOrientation(remapMat, orient);
                             float yaw = -orient[0];
                             float pitch = -orient[1];
                             float roll = orient[2];
                             if (!vcamHasBase) {
-                                vcamBasePitch = pitch;
-                                vcamBaseYaw = yaw;
-                                vcamBaseRoll = roll;
+                                vcamBasePitch = pitch; vcamBaseYaw = yaw; vcamBaseRoll = roll;
                                 vcamHasBase = true;
                                 return;
                             }
@@ -3534,7 +3997,6 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                             float dpitch = wrapAngleRad(pitch - vcamBasePitch) * sens;
                             float dyaw = wrapAngleRad(yaw - vcamBaseYaw) * sens;
                             float droll = wrapAngleRad(roll - vcamBaseRoll) * (sens * 0.45f);
-                            // Smooth low-pass Steadicam damping
                             vcamSmoothPitch += (dpitch - vcamSmoothPitch) * 0.35f;
                             vcamSmoothYaw += (dyaw - vcamSmoothYaw) * 0.35f;
                             vcamSmoothRoll += (droll - vcamSmoothRoll) * 0.30f;
@@ -3563,15 +4025,13 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private void stopGyroVcam(boolean notifyBridge) {
         vcamActive = false;
         vcamRecording = false;
+        vcamDollyFwd = 0f; vcamDollyRight = 0f; vcamDollyUp = 0f;
+        handler.removeCallbacks(vcamDollyTask);
         if (sensorManager != null && vcamSensorListener != null) {
             try { sensorManager.unregisterListener(vcamSensorListener); } catch (Throwable ignored) {}
         }
-        if (vcamBar != null) {
-            vcamBar.setVisibility(View.GONE);
-        }
-        if (notifyBridge) {
-            BFBlenderBridge.sendVcamControl("exit");
-        }
+        if (vcamBar != null) vcamBar.setVisibility(View.GONE);
+        if (notifyBridge) BFBlenderBridge.sendVcamControl("exit");
     }
 
     public void destroy() {
@@ -3586,6 +4046,12 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         }
         if (modesDropdown != null && rootLayout != null) {
             try { rootLayout.removeView(modesDropdown); } catch (Throwable ignored) {}
+        }
+        if (modesSubBranch != null && rootLayout != null) {
+            try { rootLayout.removeView(modesSubBranch); } catch (Throwable ignored) {}
+        }
+        if (hingeBar != null && rootLayout != null) {
+            try { rootLayout.removeView(hingeBar); } catch (Throwable ignored) {}
         }
         if (partsPane != null && rootLayout != null) {
             try { rootLayout.removeView(partsPane); } catch (Throwable ignored) {}
