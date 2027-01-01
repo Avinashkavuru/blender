@@ -222,6 +222,10 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
     private boolean modCtrl = false;
     private boolean modShift = false;
     private boolean modAlt = false;
+    private boolean lastStrokeCtrl = false;
+    private boolean lastStrokeShift = false;
+    private boolean lastStrokeAlt = false;
+    private long lastStrokeModTs = 0L;
 
     private String currentWordBuffer = "";
     private String lastCommittedChunk = "";
@@ -648,10 +652,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             refreshModifiers();
         });
         TextView tabKeyBtn = makeBtn("TAB", "#26364A", "#90CAF9", 10, 14, v -> {
-            BFBlenderBridge.clearStatus();
-            BFKeyInjector.executeShortcut("TAB", modCtrl, modShift, modAlt);
-            clearModifiers();
-            scheduleBridgeFeedback();
+            sendNativeSdlShortcut("TAB", modCtrl, modShift, modAlt);
         });
         TextView escKeyBtn = makeBtn("ESC", "#5F2424", "#FECACA", 10, 14, v -> {
             cancelPendingRecognize();
@@ -734,13 +735,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             } else if (activeOverlayInput != null) {
                 backspaceActiveOverlayInput(1);
             } else if (!textInputMode && (modCtrl || modShift || modAlt)) {
-                BFBlenderBridge.clearStatus();
-                String sent = BFKeyInjector.executeShortcut("BACKSPACE", modCtrl, modShift, modAlt);
-                if (!sent.isEmpty()) {
-                    flashStatus("✓ " + sent);
-                    clearModifiers();
-                    scheduleBridgeFeedback();
-                }
+                sendNativeSdlShortcut("BACKSPACE", modCtrl, modShift, modAlt);
             } else {
                 BFKeyInjector.sendBackspace(1);
                 if (!currentWordBuffer.isEmpty()) {
@@ -845,15 +840,9 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
                 String bg = (c < 3) ? "#1F2633" : (c == 3 ? "#293345" : "#253A34");
                 if ("DEL".equals(lbl)) bg = "#5C2626";
                 TextView btn = makeBtn(lbl, bg, "#FFFFFF", 10, 15, v -> {
-                    BFBlenderBridge.clearStatus();
-                    if (act.startsWith("N:")) {
-                        BFKeyInjector.executeNumpad(act.substring(2), modCtrl, modShift, modAlt, fb);
-                    } else {
-                        BFKeyInjector.executeShortcut(act.substring(2), modCtrl, modShift, modAlt);
-                    }
-                    flashStatus("✓ " + lbl);
+                    BFKeyInjector.sendChord(fb, modCtrl, modShift, modAlt);
+                    flashStatus("✓ " + formatChordLabel(lbl, modCtrl, modShift, modAlt));
                     clearModifiers();
-                    scheduleBridgeFeedback();
                 });
                 LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
@@ -1988,17 +1977,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             lastCommittedChunk = "";
             lastCommittedChunkLen = 0;
         } else {
-            BFBlenderBridge.clearStatus();
-            String sent = BFKeyInjector.executeShortcut("SPACE", modCtrl, modShift, modAlt);
-            if (!sent.isEmpty()) {
-                flashStatus("✓ " + sent);
-                clearModifiers();
-                scheduleBridgeFeedback();
-            } else {
-                BFKeyInjector.sendKey(KeyEvent.KEYCODE_SPACE);
-                flashStatus("✓ SPACE");
-                clearModifiers();
-            }
+            sendNativeSdlShortcut("SPACE", modCtrl, modShift, modAlt);
         }
     }
 
@@ -2026,14 +2005,8 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         lastCommittedChunk = "";
         lastCommittedChunkLen = 0;
         if (!textInputMode && (modCtrl || modShift || modAlt)) {
-            BFBlenderBridge.clearStatus();
-            String sent = BFKeyInjector.executeShortcut("ENTER", modCtrl, modShift, modAlt);
-            if (!sent.isEmpty()) {
-                flashStatus("✓ " + sent);
-                clearModifiers();
-                scheduleBridgeFeedback();
-                return;
-            }
+            sendNativeSdlShortcut("ENTER", modCtrl, modShift, modAlt);
+            return;
         }
         BFKeyInjector.sendKey(KeyEvent.KEYCODE_ENTER);
         flashStatus("✓ Enter");
@@ -2310,24 +2283,33 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             return;
         }
 
-        // 2. ANY Real Blender Keymap Shortcut (A-Z, 0-9, F1-F12, SPACE/TAB/DEL/HOME/END/PGUP/PGDN, symbols + Ctrl/Shift/Alt!)
+        // 2. ANY Real Blender C++ Hardware Shortcut via native SDL (Zero Python emulation, Zero fake code!)
+        boolean useCtrl = modCtrl;
+        boolean useShift = modShift;
+        boolean useAlt = modAlt;
+        if (fromAltChip && !useCtrl && !useShift && !useAlt
+                && (System.currentTimeMillis() - lastStrokeModTs) < 12000L) {
+            useCtrl = lastStrokeCtrl;
+            useShift = lastStrokeShift;
+            useAlt = lastStrokeAlt;
+        } else if (!fromAltChip) {
+            lastStrokeCtrl = modCtrl;
+            lastStrokeShift = modShift;
+            lastStrokeAlt = modAlt;
+            lastStrokeModTs = System.currentTimeMillis();
+        }
+
         String norm = BFKeyInjector.sanitizeCmdCandidate(clean);
         String upperRaw = clean.toUpperCase(java.util.Locale.US).trim();
         boolean isNamedKey = "SPACE".equals(upperRaw) || "TAB".equals(upperRaw) || "ENTER".equals(upperRaw)
             || "ESC".equals(upperRaw) || "DEL".equals(upperRaw) || "DELETE".equals(upperRaw)
             || "HOME".equals(upperRaw) || "END".equals(upperRaw) || "PGUP".equals(upperRaw)
             || "PGDN".equals(upperRaw) || "BACKSPACE".equals(upperRaw);
-        boolean isSingleSym = (norm.length() == 1);
-        if (BFKeyInjector.isSingleOrFuncKey(norm) || isNamedKey || ((modCtrl || modShift || modAlt) && isSingleSym)) {
-            String keyToSend = isNamedKey ? ("DELETE".equals(upperRaw) ? "DEL" : upperRaw) : norm;
-            BFBlenderBridge.clearStatus();
-            String sent = BFKeyInjector.executeShortcut(keyToSend, modCtrl, modShift, modAlt);
-            if (!sent.isEmpty()) {
-                flashStatus("✓ " + sent);
-                clearModifiers();
-                scheduleBridgeFeedback();
+        String keyToSend = isNamedKey ? ("DELETE".equals(upperRaw) ? "DEL" : upperRaw) : norm;
+        if (BFKeyInjector.isSingleOrFuncKey(norm) || isNamedKey || keyToSend.length() == 1) {
+            if (sendNativeSdlShortcut(keyToSend, useCtrl, useShift, useAlt)) {
+                return;
             }
-            return;
         }
 
         // 3. ANY Real Blender Operator written by name in CMD mode (e.g. "Spin", "Subdivide", "Add cube")
@@ -2379,25 +2361,102 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         numToggleBtn.setBackground(roundedBg(numpad ? "#2563EB" : "#253042", 7, "#60A5FA"));
     }
 
+    /**
+     * Maps ANY physical key label to standard Android KeyEvent.KEYCODE_* so
+     * BFKeyInjector.sendChord() injects REAL native C++ SDL hardware key events
+     * directly into Blender 5.3's wm_event_system — 100% identical to the official keyboard!
+     */
+    private static int resolveNativeKeyCode(String rawKey) {
+        if (rawKey == null) return KeyEvent.KEYCODE_UNKNOWN;
+        String k = rawKey.trim().toUpperCase(java.util.Locale.US);
+        if (k.isEmpty()) return KeyEvent.KEYCODE_UNKNOWN;
+        if (k.length() == 1) {
+            char c = k.charAt(0);
+            if (c >= 'A' && c <= 'Z') return KeyEvent.KEYCODE_A + (c - 'A');
+            if (c >= '0' && c <= '9') return KeyEvent.KEYCODE_0 + (c - '0');
+            switch (c) {
+                case ' ': return KeyEvent.KEYCODE_SPACE;
+                case '.': return KeyEvent.KEYCODE_PERIOD;
+                case ',': return KeyEvent.KEYCODE_COMMA;
+                case '/': return KeyEvent.KEYCODE_SLASH;
+                case '\\': return KeyEvent.KEYCODE_BACKSLASH;
+                case '-': return KeyEvent.KEYCODE_MINUS;
+                case '+': return KeyEvent.KEYCODE_PLUS;
+                case '=': return KeyEvent.KEYCODE_EQUALS;
+                case '[': return KeyEvent.KEYCODE_LEFT_BRACKET;
+                case ']': return KeyEvent.KEYCODE_RIGHT_BRACKET;
+                case ';': return KeyEvent.KEYCODE_SEMICOLON;
+                case '\'': return KeyEvent.KEYCODE_APOSTROPHE;
+                case '`':
+                case '~': return KeyEvent.KEYCODE_GRAVE;
+                default: return BFKeyInjector.charToKeyCode(c);
+            }
+        }
+        switch (k) {
+            case "SPACE": return KeyEvent.KEYCODE_SPACE;
+            case "TAB": return KeyEvent.KEYCODE_TAB;
+            case "ENTER":
+            case "RETURN": return KeyEvent.KEYCODE_ENTER;
+            case "ESC":
+            case "ESCAPE": return KeyEvent.KEYCODE_ESCAPE;
+            case "DEL":
+            case "DELETE": return KeyEvent.KEYCODE_FORWARD_DEL;
+            case "BACKSPACE":
+            case "BKSP": return KeyEvent.KEYCODE_DEL;
+            case "HOME": return KeyEvent.KEYCODE_MOVE_HOME;
+            case "END": return KeyEvent.KEYCODE_MOVE_END;
+            case "PGUP": return KeyEvent.KEYCODE_PAGE_UP;
+            case "PGDN": return KeyEvent.KEYCODE_PAGE_DOWN;
+            case "UP": return KeyEvent.KEYCODE_DPAD_UP;
+            case "DOWN": return KeyEvent.KEYCODE_DPAD_DOWN;
+            case "LEFT": return KeyEvent.KEYCODE_DPAD_LEFT;
+            case "RIGHT": return KeyEvent.KEYCODE_DPAD_RIGHT;
+            case "F1": return KeyEvent.KEYCODE_F1;
+            case "F2": return KeyEvent.KEYCODE_F2;
+            case "F3": return KeyEvent.KEYCODE_F3;
+            case "F4": return KeyEvent.KEYCODE_F4;
+            case "F5": return KeyEvent.KEYCODE_F5;
+            case "F6": return KeyEvent.KEYCODE_F6;
+            case "F7": return KeyEvent.KEYCODE_F7;
+            case "F8": return KeyEvent.KEYCODE_F8;
+            case "F9": return KeyEvent.KEYCODE_F9;
+            case "F10": return KeyEvent.KEYCODE_F10;
+            case "F11": return KeyEvent.KEYCODE_F11;
+            case "F12": return KeyEvent.KEYCODE_F12;
+            default: return BFKeyInjector.nameToKeyCode(k);
+        }
+    }
+
+    private String formatChordLabel(String key, boolean ctrl, boolean shift, boolean alt) {
+        StringBuilder sb = new StringBuilder();
+        if (ctrl) sb.append("Ctrl+");
+        if (shift) sb.append("Shift+");
+        if (alt) sb.append("Alt+");
+        sb.append(key);
+        return sb.toString();
+    }
+
+    private boolean sendNativeSdlShortcut(String key, boolean ctrl, boolean shift, boolean alt) {
+        int kc = resolveNativeKeyCode(key);
+        if (kc == KeyEvent.KEYCODE_UNKNOWN || kc <= 0) {
+            return false;
+        }
+        // Safety guard ONLY for bare Ctrl+Q (Quit); NEVER block Ctrl+Alt+Q (Quad View)!
+        if (ctrl && !shift && !alt && kc == KeyEvent.KEYCODE_Q) {
+            flashStatus("Ctrl+Q blocked (Safety)");
+            clearModifiers();
+            return true;
+        }
+        BFKeyInjector.sendChord(kc, ctrl, shift, alt);
+        flashStatus("✓ " + formatChordLabel(key, ctrl, shift, alt));
+        clearModifiers();
+        return true;
+    }
+
     private void updateSpaceBarLabel() {
         if (spaceBarBtn == null) return;
-        if (textInputMode) {
-            spaceBarBtn.setText("SPACE");
-            spaceBarBtn.setBackground(roundedBg("#222938", 7, "#475569"));
-            return;
-        }
-        if (modCtrl || modShift || modAlt) {
-            StringBuilder sb = new StringBuilder();
-            if (modCtrl) sb.append("CTRL+");
-            if (modShift) sb.append("SHIFT+");
-            if (modAlt) sb.append("ALT+");
-            sb.append("SPACE");
-            spaceBarBtn.setText(sb.toString());
-            spaceBarBtn.setBackground(roundedBg("#1E3A5F", 7, "#60A5FA"));
-        } else {
-            spaceBarBtn.setText("SPACE");
-            spaceBarBtn.setBackground(roundedBg("#222938", 7, "#475569"));
-        }
+        spaceBarBtn.setText("SPACE");
+        spaceBarBtn.setBackground(roundedBg("#222938", 7, "#475569"));
     }
 
     private void refreshModifiers() {
@@ -2614,7 +2673,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
         hLp.bottomMargin = dp(4);
 
         TextView title = new TextView(activity);
-        title.setText("3D MODES (V27 NATIVE)");
+        title.setText("3D MODES (V28 SDL-NATIVE)");
         title.setTextColor(Color.parseColor("#7DD3FC"));
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -2765,9 +2824,7 @@ public final class BFTouchOverlay implements BFVoiceController.Listener, SDLActi
             return;
         }
         if ("FULLSCREEN_VIEW".equals(action)) {
-            BFBlenderBridge.clearStatus();
-            BFKeyInjector.executeShortcut("SPACE", true, false, true);
-            scheduleBridgeFeedback();
+            sendNativeSdlShortcut("SPACE", true, false, true);
             return;
         }
         if ("RESET_ALL".equals(action)) {
