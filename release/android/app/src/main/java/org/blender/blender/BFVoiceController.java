@@ -615,11 +615,18 @@ public final class BFVoiceController {
             boolean ctrl = mods.contains("control") || mods.contains("ctrl");
             boolean shift = mods.contains("shift");
             boolean alt = mods.contains("alt");
-            BFBlenderBridge.clearStatus();
-            String lbl = BFKeyInjector.executeShortcut(key, ctrl, shift, alt);
-            if (!lbl.isEmpty()) {
+            int kc = BFKeyInjector.nameToKeyCode(key);
+            if (kc == 0 && key.length() == 1) {
+                kc = BFKeyInjector.charToKeyCode(key.charAt(0));
+            }
+            if (kc > 0) {
+                if (ctrl && !shift && !alt && kc == android.view.KeyEvent.KEYCODE_Q) {
+                    ack("Ctrl+Q blocked (Safety)", speakAck);
+                    return true;
+                }
+                BFKeyInjector.sendChord(kc, ctrl, shift, alt);
+                String lbl = (ctrl ? "Ctrl+" : "") + (shift ? "Shift+" : "") + (alt ? "Alt+" : "") + key;
                 ack(lbl, speakAck);
-                scheduleStatusPoll();
                 return true;
             }
         }
